@@ -25,7 +25,20 @@ Today's AI coding agents interact with codebases through tools designed for huma
 
 ## Benchmarks (Before vs. After)
 
-Measured on this repository's own `src/` directory using [`bench/benchmark.sh`](./bench/benchmark.sh) (release binary, estimated tokens at ~4 bytes/token):
+### 1. Real-World Open-Source Benchmark (`BurntSushi/ripgrep`)
+
+Measured using [`bench/benchmark_real.sh`](./bench/benchmark_real.sh) against [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (commit `496a9db`, release binary, estimated tokens at ~4 bytes/token):
+
+| Task | Before (Naive) | After (`symedit`) | Savings |
+| --- | --- | --- | --- |
+| Explore all `crates/**/*.rs` (`cat` vs `symedit outline`) | 49 ms, ~444,016 tokens | **129 ms, ~87,024 tokens** | **80.4% fewer tokens (5.1x)** |
+| Read `Searcher::search_slice` (`cat searcher/mod.rs` vs `symedit read`) | 11 ms, ~10,921 tokens | **25 ms, ~237 tokens** | **97.8% fewer tokens (46.1x)** |
+| Repo-wide symbol search (`symedit search 'search_slice'`) | — | **142 ms, ~96 tokens** | Targeted symbol hits only |
+| Full-repo AST syntax check (`symedit check crates/`) | — | **133 ms, ~6 tokens** | Instant syntax validation |
+
+### 2. Local Repo Benchmark (`symedit/src`)
+
+Measured on this repository's own `src/` directory using [`bench/benchmark.sh`](./bench/benchmark.sh):
 
 | Task | Before (Naive) | After (`symedit`) | Savings / Speedup |
 | --- | --- | --- | --- |
