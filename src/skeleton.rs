@@ -387,13 +387,10 @@ fn scan_to_matching_brace(
                 col += 1;
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
-                if let Some(off) = memchr::memchr(b'\n', &bytes[i + 2..]) {
-                    i += 2 + off + 1;
-                    row += 1;
-                    col = 0;
-                } else {
-                    return None;
-                }
+                let off = memchr::memchr(b'\n', &bytes[i + 2..])?;
+                i += 2 + off + 1;
+                row += 1;
+                col = 0;
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 let nested = lang == SupportedLang::Rust;

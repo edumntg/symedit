@@ -274,20 +274,25 @@ pub fn execute_transaction(
         });
     }
 
-    let mut written: Vec<(&Path, &str)> = Vec::new();
     for item in &staged {
-        if let Err(err) = atomic_write(&item.path, &item.updated) {
-            for (prev_path, prev_content) in written.into_iter().rev() {
-                let _ = atomic_write(prev_path, prev_content);
+        ensure_unchanged(&item.path, &item.original)?;
+    }
+    for (index, item) in staged.iter().enumerate() {
+        if let Err(err) = replace_checked(&item.path, &item.original, &item.updated) {
+            let mut failed = Vec::new();
+            for prev in staged[..index].iter().rev() {
+                if replace_checked(&prev.path, &prev.updated, &prev.original).is_err() {
+                    failed.push(prev.path.display().to_string());
+                }
             }
-            return Err(err).with_context(|| {
-                format!(
-                    "Atomic commit failed on '{}'; rolled back previous files",
-                    item.path.display()
-                )
-            });
+            if !failed.is_empty() {
+                return Err(err).context(format!("Rollback incomplete for {}", failed.join(", ")));
+            }
+            return Err(err).context(format!(
+                "Failed committing '{}', prior edits rolled back",
+                item.path.display()
+            ));
         }
-        written.push((&item.path, &item.original));
     }
 
     Ok(TransactionResult {
@@ -312,8 +317,17 @@ pub fn execute_move(
         bail!("Source and destination paths are identical");
     }
 
+    if src.is_symlink() || dst.is_symlink() {
+        bail!("Refusing to move through a symbolic link");
+    }
+    if dst.try_exists()? && src.canonicalize()? == dst.canonicalize()? {
+        bail!("Source and destination refer to the same file");
+    }
     match symbol {
         None => {
+            if dst.try_exists()? {
+                bail!("Destination '{}' already exists", dst.display());
+            }
             // Whole-file move/rename
             let content = fs::read_to_string(src)
                 .with_context(|| format!("Failed to read '{}'", src.display()))?;
@@ -339,10 +353,12 @@ pub fn execute_move(
                 if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
-                if fs::rename(src, dst).is_err() {
-                    // Cross-filesystem fallback: atomic write then remove
-                    atomic_write(dst, &content)?;
-                    fs::remove_file(src)?;
+                // A no-clobber persist also works across filesystems.
+                ensure_unchanged(src, &content)?;
+                create_new(dst, &content, Some(fs::metadata(src)?.permissions()))?;
+                if let Err(err) = fs::remove_file(src) {
+                    fs::remove_file(dst).context("Move failed and destination rollback failed")?;
+                    return Err(err.into());
                 }
             }
             Ok(MoveResult {
@@ -415,14 +431,23 @@ pub fn execute_move(
             if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            atomic_write(dst, &dst_updated)?;
-            if let Err(err) = atomic_write(src, &src_updated) {
+            ensure_unchanged(src, &src_orig)?;
+            if dst_exs {
+                replace_checked(dst, &dst_orig, &dst_updated)?;
+            } else {
+                create_new(dst, &dst_updated, None)?;
+            }
+            if let Err(err) = replace_checked(src, &src_orig, &src_updated) {
                 if dst_exs {
-                    let _ = atomic_write(dst, &dst_orig);
+                    replace_checked(dst, &dst_updated, &dst_orig)
+                        .context("Move failed and destination rollback failed")?;
                 } else {
-                    let _ = fs::remove_file(dst);
+                    ensure_unchanged(dst, &dst_updated)?;
+                    fs::remove_file(dst).context("Move failed and destination rollback failed")?;
                 }
-                return Err(err).context("Failed committing source file during symbol move; rolled back destination");
+                return Err(err).context(
+                    "Failed committing source file during symbol move; rolled back destination",
+                );
             }
 
             Ok(MoveResult {
@@ -438,14 +463,70 @@ pub fn execute_move(
     }
 }
 
-pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
+fn create_new(path: &Path, content: &str, mode: Option<fs::Permissions>) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(parent_dir(path))?;
+    tmp.write_all(content.as_bytes())?;
+    if let Some(mode) = mode {
+        tmp.as_file().set_permissions(mode)?;
+    }
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = NamedTempFile::new_in(parent)?;
+        .unwrap_or(Path::new("."))
+}
+
+fn ensure_unchanged(path: &Path, expected: &str) -> Result<()> {
+    if path.is_symlink() || fs::read(path)? != expected.as_bytes() {
+        bail!(
+            "File changed during edit or is a symlink: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn replace_checked(path: &Path, original: &str, updated: &str) -> Result<()> {
+    write_file(path, updated, Some(original))
+}
+
+pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    write_file(path, content, None)
+}
+
+fn write_file(path: &Path, content: &str, expected: Option<&str>) -> Result<()> {
+    if path.is_symlink() {
+        bail!("Refusing to replace symbolic link '{}'", path.display());
+    }
+    let mut tmp = NamedTempFile::new_in(parent_dir(path))?;
     tmp.write_all(content.as_bytes())?;
     tmp.flush()?;
-    tmp.persist(path).map_err(|e| anyhow::anyhow!(e.error))?;
+    if let Some(original) = expected {
+        ensure_unchanged(path, original)?;
+    }
+    if path.try_exists()? {
+        tmp.as_file()
+            .set_permissions(fs::metadata(path)?.permissions())?;
+        tmp.persist(path).map_err(|e| e.error)?;
+    } else {
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_snapshot_does_not_overwrite_newer_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.py");
+        fs::write(&file, "newer").unwrap();
+        assert!(replace_checked(&file, "older", "ours").is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "newer");
+    }
 }

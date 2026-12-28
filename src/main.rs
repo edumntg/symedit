@@ -687,7 +687,7 @@ fn collect_supported_files_sorted_by_size(path: &Path) -> Result<Vec<PathBuf>> {
         })
         .collect();
     // Largest files first so Rayon threads start heavy parses immediately without tail stragglers
-    sized.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    sized.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     Ok(sized.into_iter().map(|(_, p)| p).collect())
 }
 
