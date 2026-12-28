@@ -46,11 +46,28 @@ Measured on this repository's own `src/` directory using [`bench/benchmark.sh`](
 | Inspect 1 function (`cat src/symbols.rs` vs `symedit read --symbol`) | 8 ms, ~4,956 tokens | **14 ms, ~325 tokens** | **93.4% fewer tokens (15.2x)** |
 | Syntax feedback (`cargo check` vs `symedit check src/`) | 8,287 ms | **16 ms** | **517x faster** |
 
+## Installation
+
+Requires Rust (`rustc` / `cargo` 1.75+).
+
+```bash
+git clone https://github.com/edumntg/symedit.git
+cd symedit
+
+# Option A: install directly into Cargo's bin directory (~/.cargo/bin)
+cargo install --path .
+
+# Option B: build release binary and copy into PATH
+cargo build --release
+install -m 755 target/release/symedit ~/.local/bin/symedit
+
+# Verify installation
+symedit --version
+```
+
 ## Usage
 
 ```bash
-cargo build --release
-
 # 1. Structural outline of a file or directory
 symedit outline src/ --json
 
@@ -70,9 +87,62 @@ symedit apply --tx edits.json --json
 symedit check src/ --json
 ```
 
-## Testing
+## Testing & Verification
 
 ```bash
+# Run unit & integration test suite (Rust, Python, TS, Go + atomic rollback tests)
 cargo test
+
+# Quick live smoke test on this repository
+symedit outline src/
+symedit read src/symbols.rs --symbol resolve_symbol
+symedit check src/
+
+# Run reproducible benchmarks (local + real open-source BurntSushi/ripgrep)
 ./bench/benchmark.sh
+./bench/benchmark_real.sh
 ```
+
+## Integrating with AI Agents & Harnesses
+
+### 1. Skills-Compatible Agents (Antigravity, Claude Code, Codex CLI)
+
+Install the compact [`SKILL.md`](./SKILL.md) (~45 lines, zero fluff) into your agent's skills directory once `symedit` is on `PATH`:
+
+```bash
+# Antigravity (global)
+mkdir -p ~/.gemini/antigravity/skills/symedit && cp SKILL.md ~/.gemini/antigravity/skills/symedit/
+
+# Claude Code (global or project-local .claude/skills/symedit/)
+mkdir -p ~/.claude/skills/symedit && cp SKILL.md ~/.claude/skills/symedit/
+
+# Codex CLI
+mkdir -p ~/.codex/skills/symedit && cp SKILL.md ~/.codex/skills/symedit/
+```
+
+### 2. Instruction-File Harnesses (`AGENTS.md`, `CLAUDE.md`, Cursor, Windsurf, Cline)
+
+Add a concise directive to your project's `AGENTS.md`, `CLAUDE.md`, or `.cursorrules`:
+
+```markdown
+- Use `symedit outline <path> --json` before reading whole source files.
+- Use `symedit read <file> --symbol <Id>` to inspect specific functions/methods.
+- Use `symedit replace|insert|delete|apply` for syntax-verified atomic edits (see `SKILL.md`).
+```
+
+### 3. Custom Agent Harnesses (Python / TypeScript)
+
+Call `symedit` directly with `--json` as a structured tool:
+
+```python
+import json, subprocess
+
+def symedit_outline(path: str) -> list[dict]:
+    res = subprocess.run(
+        ["symedit", "outline", path, "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    return json.loads(res.stdout)
+```
+
+> **Exit-code contract for harnesses:** `0` = committed/ok, `1` = CLI/symbol resolution error, `2` = syntax verification failed (`"committed": false`, disk untouched, `diagnostics` populated).
