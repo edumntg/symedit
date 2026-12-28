@@ -1,0 +1,2 @@
+[env]
+CFLAGS = "-O3 -march=native -DNDEBUG"

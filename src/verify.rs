@@ -1,5 +1,5 @@
 use crate::lang::SupportedLang;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
@@ -12,17 +12,19 @@ pub struct SyntaxDiagnostic {
     pub snippet: String,
 }
 
+#[inline]
 pub fn parse_source(lang: SupportedLang, source: &str) -> Result<Tree> {
-    let mut parser = lang.new_parser()?;
-    parser
-        .parse(source, None)
-        .ok_or_else(|| anyhow!("tree-sitter returned None while parsing {:?}", lang))
+    lang.parse_pooled(source)
 }
 
 pub fn check_syntax(lang: SupportedLang, source: &str) -> Result<Vec<SyntaxDiagnostic>> {
-    let tree = parse_source(lang, source)?;
+    let tree = lang.parse_pooled(source)?;
+    let root = tree.root_node();
+    if !root.has_error() {
+        return Ok(Vec::new());
+    }
     let mut diagnostics = Vec::new();
-    collect_errors(tree.root_node(), source, &mut diagnostics);
+    collect_errors(root, source, &mut diagnostics);
     Ok(diagnostics)
 }
 
@@ -64,10 +66,23 @@ fn collect_errors(node: Node, source: &str, out: &mut Vec<SyntaxDiagnostic>) {
 
 fn snippet_for_node(node: Node, source: &str) -> String {
     let text = node.utf8_text(source.as_bytes()).unwrap_or("");
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() > 80 {
-        format!("{}...", &compact[..80])
-    } else if compact.is_empty() {
+    let mut compact = String::with_capacity(text.len().min(84));
+    for word in text.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(word);
+        if compact.len() > 80 {
+            let mut cut = 80;
+            while cut > 0 && !compact.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            compact.truncate(cut);
+            compact.push_str("...");
+            return compact;
+        }
+    }
+    if compact.is_empty() {
         line_at(source, node.start_position().row)
     } else {
         compact

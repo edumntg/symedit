@@ -1,49 +1,55 @@
 ---
 name: symedit
-description: Semantic AST code exploration and atomic symbol-level editing for Rust, Python, JS/TS, and Go. Use instead of raw full-file reads or brittle search/replace edits.
+description: Semantic AST code exploration, line-range inspection, syntax-verified editing, and atomic file/symbol moves for Rust, Python, JS/TS, and Go. Use instead of full-file reads or brittle search/replace.
 ---
 
 # symedit
 
-Use `symedit` to inspect code structure cheaply and apply syntax-verified edits by symbol ID.
+Inspect code structure cheaply and apply syntax-verified atomic edits by symbol ID or line range.
 
-## Workflow
+## Commands
 
-1. **Outline before reading**: Get signatures and line ranges first instead of reading whole files.
+1. **Outline before reading**:
    ```bash
    symedit outline <file-or-dir> --json
    ```
-2. **Read only the target symbol**:
+2. **Read target symbol or specific line range**:
    ```bash
-   symedit read <file> --symbol <QualifiedId> --json
+   symedit read  <file> --symbol <QualifiedId> --json
+   symedit lines <file> --start 10 --end 40 [--number] --json
    ```
-   - Rust separator: `::` (e.g. `AuthService::validate_token`)
-   - Python/JS/TS/Go separator: `.` (e.g. `Calculator.add`, `Server.Start`)
+   Separators: `::` for Rust (`AuthService::validate_token`), `.` for Python/JS/TS/Go (`Calculator.add`).
 3. **Search symbols across a repo**:
    ```bash
    symedit search <dir> --query <substring> [--kind fn|method|struct|class|impl|interface] --json
    ```
-4. **Edit atomically with syntax verification** (enabled by default; rejects broken syntax without modifying disk):
+4. **Edit by symbol or line range (syntax-verified before disk write)**:
    ```bash
-   symedit replace <file> --symbol <Id> --code '<full new symbol>' --json
-   symedit insert  <file> --after <Id>  --code '<new symbol>' --json
-   symedit insert  <file> --before <Id> --code '<new symbol>' --json
-   symedit delete  <file> --symbol <Id> --json
+   symedit replace       <file> --symbol <Id> --code '<new symbol>' --json
+   symedit insert        <file> --after <Id>  --code '<new symbol>' --json
+   symedit insert        <file> --before <Id> --code '<new symbol>' --json
+   symedit delete        <file> --symbol <Id> --json
+   symedit replace-lines <file> --start 10 --end 15 --code '<new lines>' --json
+   symedit delete-lines  <file> --start 10 --end 15 --json
    ```
-   Use `--code-file <path>` or `--stdin` for multiline code. Add `--dry-run` to validate without writing.
-5. **Multi-file atomic transaction** (all-or-nothing rollback on any syntax error):
+   Pass `--code-file <path>` or `--stdin` for multiline payloads, `--dry-run` to validate only.
+5. **Move file or move symbol across files atomically**:
+   ```bash
+   symedit move <src-file> <dst-file> --json
+   symedit move <src-file> <dst-file> --symbol <Id> --json
+   ```
+6. **Multi-file atomic transaction** (rolls back all files on any syntax error):
    ```bash
    symedit apply --tx edits.json --json
    ```
-   Schema: `{"edits":[{"file":"path","ops":[{"op":"replace","symbol":"Id","code":"..."}]}]}`
-   Valid `op`: `replace`, `insert_before`, `insert_after`, `delete`.
-6. **Fast syntax check**:
+   Ops: `replace`, `insert_before`, `insert_after`, `delete`, `replace_lines`, `delete_lines`.
+7. **Fast syntax check**:
    ```bash
-   symedit check <file-or-dir> --json
+   symedit check <file-or-dir> [--no-cache] --json
    ```
 
 ## Exit Codes
 
 - `0`: Success (`"committed": true` for writes).
-- `1`: CLI/IO/symbol resolution error (error message lists matching or available symbol IDs).
-- `2`: Syntax verification failed (`"committed": false`, disk untouched, `diagnostics` contains line/col/message).
+- `1`: CLI/IO/symbol resolution error (lists candidate/available symbol IDs).
+- `2`: Syntax verification failed (`"committed": false`, disk untouched, `diagnostics` populated).

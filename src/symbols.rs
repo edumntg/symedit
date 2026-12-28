@@ -1,5 +1,4 @@
 use crate::lang::SupportedLang;
-use crate::verify::parse_source;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
@@ -21,56 +20,115 @@ pub struct Symbol {
 }
 
 pub fn extract_symbols(lang: SupportedLang, source: &str) -> Result<Vec<Symbol>> {
-    let tree = parse_source(lang, source)?;
+    extract_symbols_opts(lang, source, true)
+}
+
+pub fn extract_symbols_opts(
+    lang: SupportedLang,
+    source: &str,
+    include_docs: bool,
+) -> Result<Vec<Symbol>> {
+    extract_symbols_filtered(lang, source, include_docs, None)
+}
+
+pub fn extract_symbols_filtered(
+    lang: SupportedLang,
+    source: &str,
+    include_docs: bool,
+    must_contain: Option<&[u8]>,
+) -> Result<Vec<Symbol>> {
+    let tree = lang.parse_skeleton(source, must_contain)?;
     let root = tree.root_node();
-    let mut symbols = Vec::new();
-    visit_node(lang, root, source, None, &mut symbols);
+    let mut symbols = Vec::with_capacity(16);
+    visit_node(lang, root, source, None, include_docs, &mut symbols);
     Ok(symbols)
 }
 
 pub fn flatten_symbols(symbols: &[Symbol]) -> Vec<&Symbol> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(symbols.len() * 2);
+    flatten_into(symbols, &mut out);
+    out
+}
+
+fn flatten_into<'a>(symbols: &'a [Symbol], out: &mut Vec<&'a Symbol>) {
     for s in symbols {
         out.push(s);
-        out.extend(flatten_symbols(&s.children));
+        if !s.children.is_empty() {
+            flatten_into(&s.children, out);
+        }
     }
-    out
+}
+
+#[inline]
+fn ids_match_normalized(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    // Compare treating "::" and "." equivalently without heap allocation
+    let mut ia = a.split("::").flat_map(|p| p.split('.'));
+    let mut ib = b.split("::").flat_map(|p| p.split('.'));
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(pa), Some(pb)) if pa == pb => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 pub fn resolve_symbol<'a>(symbols: &'a [Symbol], query: &str) -> Result<&'a Symbol> {
     let flat = flatten_symbols(symbols);
-    let normalized = query.replace("::", ".");
 
-    // 1. Exact id match
-    let exact: Vec<&Symbol> = flat
-        .iter()
-        .copied()
-        .filter(|s| s.id == query || s.id.replace("::", ".") == normalized)
-        .collect();
-    if exact.len() == 1 {
-        return Ok(exact[0]);
+    // 1. Exact or separator-normalized ID match
+    let mut first_exact: Option<&Symbol> = None;
+    let mut ambiguous_exact: Vec<&str> = Vec::new();
+    for &s in &flat {
+        if ids_match_normalized(&s.id, query) {
+            if let Some(prev) = first_exact {
+                if ambiguous_exact.is_empty() {
+                    ambiguous_exact.push(&prev.id);
+                }
+                ambiguous_exact.push(&s.id);
+            } else {
+                first_exact = Some(s);
+            }
+        }
     }
-    if exact.len() > 1 {
-        let ids: Vec<&str> = exact.iter().map(|s| s.id.as_str()).collect();
+    if !ambiguous_exact.is_empty() {
         bail!(
             "Ambiguous symbol '{}'. Matches: {}",
             query,
-            ids.join(", ")
+            ambiguous_exact.join(", ")
         );
+    }
+    if let Some(hit) = first_exact {
+        return Ok(hit);
     }
 
     // 2. Short name match
-    let by_name: Vec<&Symbol> = flat.iter().copied().filter(|s| s.name == query).collect();
-    if by_name.len() == 1 {
-        return Ok(by_name[0]);
+    let mut first_name: Option<&Symbol> = None;
+    let mut ambiguous_name: Vec<&str> = Vec::new();
+    for &s in &flat {
+        if s.name == query {
+            if let Some(prev) = first_name {
+                if ambiguous_name.is_empty() {
+                    ambiguous_name.push(&prev.id);
+                }
+                ambiguous_name.push(&s.id);
+            } else {
+                first_name = Some(s);
+            }
+        }
     }
-    if by_name.len() > 1 {
-        let ids: Vec<&str> = by_name.iter().map(|s| s.id.as_str()).collect();
+    if !ambiguous_name.is_empty() {
         bail!(
             "Ambiguous symbol '{}'. Specify qualified id from: {}",
             query,
-            ids.join(", ")
+            ambiguous_name.join(", ")
         );
+    }
+    if let Some(hit) = first_name {
+        return Ok(hit);
     }
 
     let available: Vec<&str> = flat.iter().take(15).map(|s| s.id.as_str()).collect();
@@ -86,37 +144,72 @@ fn visit_node(
     node: Node,
     source: &str,
     parent_id: Option<&str>,
+    include_docs: bool,
     out: &mut Vec<Symbol>,
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match lang {
-            SupportedLang::Rust => visit_rust_node(child, source, parent_id, out),
-            SupportedLang::Python => visit_python_node(child, source, parent_id, out),
+            SupportedLang::Rust => visit_rust_node(child, source, parent_id, include_docs, out),
+            SupportedLang::Python => visit_python_node(child, source, parent_id, include_docs, out),
             SupportedLang::JavaScript | SupportedLang::TypeScript | SupportedLang::Tsx => {
-                visit_js_ts_node(lang, child, source, parent_id, out)
+                visit_js_ts_node(lang, child, source, parent_id, include_docs, out)
             }
-            SupportedLang::Go => visit_go_node(child, source, parent_id, out),
+            SupportedLang::Go => visit_go_node(child, source, parent_id, include_docs, out),
         }
     }
 }
 
+#[inline]
 fn qualify(lang: SupportedLang, parent: Option<&str>, name: &str) -> String {
     match parent {
-        Some(p) => format!("{}{}{}", p, lang.separator(), name),
+        Some(p) => {
+            let sep = lang.separator();
+            let mut s = String::with_capacity(p.len() + sep.len() + name.len());
+            s.push_str(p);
+            s.push_str(sep);
+            s.push_str(name);
+            s
+        }
         None => name.to_string(),
     }
 }
 
+#[inline]
 fn text_of<'a>(node: Node, source: &'a str) -> &'a str {
-    node.utf8_text(source.as_bytes()).unwrap_or("")
+    &source[node.start_byte()..node.end_byte()]
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Collapse whitespace in a single pass with zero intermediate Vec allocations.
+fn collapse_ws_trimmed(raw: &str, max_len: usize, strip_colon: bool) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len + 4));
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() > max_len {
+            let mut cut = max_len;
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("...");
+            return out;
+        }
+    }
+    while out.ends_with('{') || out.ends_with(' ') || (strip_colon && out.ends_with(':')) {
+        out.pop();
+    }
+    out
 }
 
-fn extract_signature(node: Node, source: &str, body_field: Option<&str>) -> String {
+fn extract_signature(
+    node: Node,
+    source: &str,
+    body_field: Option<&str>,
+    strip_colon: bool,
+) -> String {
     let raw = if let Some(field) = body_field {
         if let Some(body) = node.child_by_field_name(field) {
             &source[node.start_byte()..body.start_byte()]
@@ -126,48 +219,47 @@ fn extract_signature(node: Node, source: &str, body_field: Option<&str>) -> Stri
     } else {
         text_of(node, source).lines().next().unwrap_or("")
     };
-    let sig = collapse_ws(raw).trim_end_matches('{').trim().to_string();
-    if sig.len() > 160 {
-        format!("{}...", &sig[..160])
-    } else {
-        sig
-    }
+    collapse_ws_trimmed(raw, 160, strip_colon)
 }
 
 fn extract_preceding_doc(node: Node, source: &str) -> Option<String> {
     let mut prev = node.prev_sibling();
-    let mut docs = Vec::new();
+    let mut earliest_doc: Option<&str> = None;
     while let Some(p) = prev {
         let k = p.kind();
         if k == "line_comment" || k == "block_comment" || k == "comment" {
             let t = text_of(p, source).trim();
-            if t.starts_with("///") || t.starts_with("/**") || t.starts_with("#") || t.starts_with("//") {
-                docs.push(t.to_string());
+            if t.starts_with("///")
+                || t.starts_with("/**")
+                || t.starts_with('#')
+                || t.starts_with("//")
+            {
+                earliest_doc = Some(t);
                 prev = p.prev_sibling();
                 continue;
             }
         }
         break;
     }
-    if docs.is_empty() {
-        return None;
-    }
-    docs.reverse();
-    let first = docs[0]
+    let raw = earliest_doc?;
+    let first = raw
+        .lines()
+        .next()
+        .unwrap_or("")
         .trim_start_matches("///")
         .trim_start_matches("//")
         .trim_start_matches("/**")
         .trim_start_matches('#')
         .trim_end_matches("*/")
-        .trim()
-        .to_string();
+        .trim();
     if first.is_empty() {
         None
     } else {
-        Some(first)
+        Some(first.to_string())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_symbol(
     lang: SupportedLang,
     node: Node,
@@ -176,6 +268,7 @@ fn make_symbol(
     name: String,
     kind: &str,
     signature: String,
+    include_docs: bool,
     children: Vec<Symbol>,
 ) -> Symbol {
     let id = qualify(lang, parent_id, &name);
@@ -184,7 +277,11 @@ fn make_symbol(
         name,
         kind: kind.to_string(),
         signature,
-        doc: extract_preceding_doc(node, source),
+        doc: if include_docs {
+            extract_preceding_doc(node, source)
+        } else {
+            None
+        },
         start_line: node.start_position().row + 1,
         end_line: node.end_position().row + 1,
         start_byte: node.start_byte(),
@@ -193,13 +290,19 @@ fn make_symbol(
     }
 }
 
-fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Vec<Symbol>) {
+fn visit_rust_node(
+    node: Node,
+    source: &str,
+    parent_id: Option<&str>,
+    include_docs: bool,
+    out: &mut Vec<Symbol>,
+) {
     match node.kind() {
         "function_item" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
                 let kind = if parent_id.is_some() { "method" } else { "fn" };
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     SupportedLang::Rust,
                     node,
@@ -208,6 +311,7 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
                     name,
                     kind,
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -216,12 +320,19 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
                 let kind = node.kind().trim_end_matches("_item");
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 let mut children = Vec::new();
                 if node.kind() == "trait_item" {
                     if let Some(body) = node.child_by_field_name("body") {
                         let id = qualify(SupportedLang::Rust, parent_id, &name);
-                        visit_node(SupportedLang::Rust, body, source, Some(&id), &mut children);
+                        visit_node(
+                            SupportedLang::Rust,
+                            body,
+                            source,
+                            Some(&id),
+                            include_docs,
+                            &mut children,
+                        );
                     }
                 }
                 out.push(make_symbol(
@@ -232,6 +343,7 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
                     name,
                     kind,
                     sig,
+                    include_docs,
                     children,
                 ));
             }
@@ -239,11 +351,18 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
         "mod_item" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 let mut children = Vec::new();
                 if let Some(body) = node.child_by_field_name("body") {
                     let id = qualify(SupportedLang::Rust, parent_id, &name);
-                    visit_node(SupportedLang::Rust, body, source, Some(&id), &mut children);
+                    visit_node(
+                        SupportedLang::Rust,
+                        body,
+                        source,
+                        Some(&id),
+                        include_docs,
+                        &mut children,
+                    );
                 }
                 out.push(make_symbol(
                     SupportedLang::Rust,
@@ -253,6 +372,7 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
                     name,
                     "mod",
                     sig,
+                    include_docs,
                     children,
                 ));
             }
@@ -260,18 +380,17 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
         "impl_item" => {
             let type_name = node
                 .child_by_field_name("type")
-                .map(|n| collapse_ws(text_of(n, source)))
+                .map(|n| collapse_ws_trimmed(text_of(n, source), 120, false))
                 .unwrap_or_else(|| "impl".to_string());
             let trait_name = node
                 .child_by_field_name("trait")
-                .map(|n| collapse_ws(text_of(n, source)));
+                .map(|n| collapse_ws_trimmed(text_of(n, source), 120, false));
             let display_name = match trait_name {
                 Some(t) => format!("{} for {}", t, type_name),
                 None => type_name.clone(),
             };
-            let sig = extract_signature(node, source, Some("body"));
+            let sig = extract_signature(node, source, Some("body"), false);
             let mut children = Vec::new();
-            // Methods inside `impl Foo` qualify under `Foo::method`
             let child_parent = qualify(SupportedLang::Rust, parent_id, &type_name);
             if let Some(body) = node.child_by_field_name("body") {
                 visit_node(
@@ -279,6 +398,7 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
                     body,
                     source,
                     Some(&child_parent),
+                    include_docs,
                     &mut children,
                 );
             }
@@ -290,6 +410,7 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
                 display_name,
                 "impl",
                 sig,
+                include_docs,
                 children,
             ));
         }
@@ -297,13 +418,18 @@ fn visit_rust_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut 
     }
 }
 
-fn visit_python_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Vec<Symbol>) {
+fn visit_python_node(
+    node: Node,
+    source: &str,
+    parent_id: Option<&str>,
+    include_docs: bool,
+    out: &mut Vec<Symbol>,
+) {
     match node.kind() {
         "decorated_definition" => {
-            // Unwrap decorated function/class while keeping full byte span of the decorator + def
             if let Some(def) = node.child_by_field_name("definition") {
                 let mut inner = Vec::new();
-                visit_python_node(def, source, parent_id, &mut inner);
+                visit_python_node(def, source, parent_id, include_docs, &mut inner);
                 for mut sym in inner {
                     sym.start_byte = node.start_byte();
                     sym.start_line = node.start_position().row + 1;
@@ -315,10 +441,7 @@ fn visit_python_node(node: Node, source: &str, parent_id: Option<&str>, out: &mu
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
                 let kind = if parent_id.is_some() { "method" } else { "fn" };
-                let sig = extract_signature(node, source, Some("body"))
-                    .trim_end_matches(':')
-                    .trim()
-                    .to_string();
+                let sig = extract_signature(node, source, Some("body"), true);
                 out.push(make_symbol(
                     SupportedLang::Python,
                     node,
@@ -327,6 +450,7 @@ fn visit_python_node(node: Node, source: &str, parent_id: Option<&str>, out: &mu
                     name,
                     kind,
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -334,14 +458,18 @@ fn visit_python_node(node: Node, source: &str, parent_id: Option<&str>, out: &mu
         "class_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"))
-                    .trim_end_matches(':')
-                    .trim()
-                    .to_string();
+                let sig = extract_signature(node, source, Some("body"), true);
                 let mut children = Vec::new();
                 let id = qualify(SupportedLang::Python, parent_id, &name);
                 if let Some(body) = node.child_by_field_name("body") {
-                    visit_node(SupportedLang::Python, body, source, Some(&id), &mut children);
+                    visit_node(
+                        SupportedLang::Python,
+                        body,
+                        source,
+                        Some(&id),
+                        include_docs,
+                        &mut children,
+                    );
                 }
                 out.push(make_symbol(
                     SupportedLang::Python,
@@ -351,6 +479,7 @@ fn visit_python_node(node: Node, source: &str, parent_id: Option<&str>, out: &mu
                     name,
                     "class",
                     sig,
+                    include_docs,
                     children,
                 ));
             }
@@ -364,6 +493,7 @@ fn visit_js_ts_node(
     node: Node,
     source: &str,
     parent_id: Option<&str>,
+    include_docs: bool,
     out: &mut Vec<Symbol>,
 ) {
     match node.kind() {
@@ -371,7 +501,7 @@ fn visit_js_ts_node(
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 let mut inner = Vec::new();
-                visit_js_ts_node(lang, child, source, parent_id, &mut inner);
+                visit_js_ts_node(lang, child, source, parent_id, include_docs, &mut inner);
                 for mut sym in inner {
                     sym.start_byte = node.start_byte();
                     sym.start_line = node.start_position().row + 1;
@@ -382,7 +512,7 @@ fn visit_js_ts_node(
         "function_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     lang,
                     node,
@@ -391,6 +521,7 @@ fn visit_js_ts_node(
                     name,
                     "fn",
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -398,11 +529,11 @@ fn visit_js_ts_node(
         "class_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 let mut children = Vec::new();
                 let id = qualify(lang, parent_id, &name);
                 if let Some(body) = node.child_by_field_name("body") {
-                    visit_node(lang, body, source, Some(&id), &mut children);
+                    visit_node(lang, body, source, Some(&id), include_docs, &mut children);
                 }
                 out.push(make_symbol(
                     lang,
@@ -412,6 +543,7 @@ fn visit_js_ts_node(
                     name,
                     "class",
                     sig,
+                    include_docs,
                     children,
                 ));
             }
@@ -419,7 +551,7 @@ fn visit_js_ts_node(
         "method_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     lang,
                     node,
@@ -428,6 +560,7 @@ fn visit_js_ts_node(
                     name,
                     "method",
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -440,7 +573,7 @@ fn visit_js_ts_node(
                     "type_alias_declaration" => "type",
                     _ => "enum",
                 };
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     lang,
                     node,
@@ -449,12 +582,12 @@ fn visit_js_ts_node(
                     name,
                     kind,
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            // Capture top-level arrow functions like `const foo = (...) => { ... }`
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "variable_declarator" {
@@ -464,7 +597,7 @@ fn visit_js_ts_node(
                     ) {
                         if val.kind() == "arrow_function" || val.kind() == "function_expression" {
                             let name = text_of(name_node, source).to_string();
-                            let sig = extract_signature(node, source, None);
+                            let sig = extract_signature(node, source, None, false);
                             out.push(make_symbol(
                                 lang,
                                 node,
@@ -473,6 +606,7 @@ fn visit_js_ts_node(
                                 name,
                                 "fn",
                                 sig,
+                                include_docs,
                                 vec![],
                             ));
                         }
@@ -484,12 +618,18 @@ fn visit_js_ts_node(
     }
 }
 
-fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Vec<Symbol>) {
+fn visit_go_node(
+    node: Node,
+    source: &str,
+    parent_id: Option<&str>,
+    include_docs: bool,
+    out: &mut Vec<Symbol>,
+) {
     match node.kind() {
         "function_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = text_of(name_node, source).to_string();
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     SupportedLang::Go,
                     node,
@@ -498,6 +638,7 @@ fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Ve
                     name,
                     "fn",
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -517,7 +658,7 @@ fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Ve
                             .to_string()
                     })
                     .filter(|s| !s.is_empty());
-                let sig = extract_signature(node, source, Some("body"));
+                let sig = extract_signature(node, source, Some("body"), false);
                 out.push(make_symbol(
                     SupportedLang::Go,
                     node,
@@ -526,6 +667,7 @@ fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Ve
                     name,
                     "method",
                     sig,
+                    include_docs,
                     vec![],
                 ));
             }
@@ -544,7 +686,7 @@ fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Ve
                                 _ => "type",
                             })
                             .unwrap_or("type");
-                        let sig = extract_signature(node, source, None);
+                        let sig = extract_signature(node, source, None, false);
                         out.push(make_symbol(
                             SupportedLang::Go,
                             node,
@@ -553,6 +695,7 @@ fn visit_go_node(node: Node, source: &str, parent_id: Option<&str>, out: &mut Ve
                             name,
                             type_kind,
                             sig,
+                            include_docs,
                             vec![],
                         ));
                     }

@@ -19,9 +19,23 @@ Today's AI coding agents interact with codebases through tools designed for huma
 `symedit` replaces raw text manipulation with **structural, symbol-aware operations** backed by `tree-sitter` (Rust, Python, JavaScript, TypeScript/TSX, Go), exposed via a zero-decoration, token-dense CLI and JSON interface:
 
 - **Progressive Disclosure (`outline`):** Return only symbol signatures, kinds, and line ranges before expanding specific bodies on demand.
-- **Symbol Addressing (`read`, `replace`, `insert`, `delete`):** Target symbols by qualified ID (e.g. `AuthService::validate_token`, `Calculator.add`, `Server.Start`) with actionable disambiguation errors.
-- **Atomic Multi-File Transactions (`apply --tx`):** Apply edits across multiple files in memory, syntax-verify every modified file via `tree-sitter`, and commit atomically—or roll back cleanly if any file has a syntax error.
-- **Instant Syntax Verification (`check`):** Sub-20ms structural syntax check across repositories.
+- **Symbol & Line-Range Addressing (`read`, `lines`, `replace`, `replace-lines`, `delete-lines`, `insert`, `delete`):** Target symbols by qualified ID (`AuthService::validate_token`, `Calculator.add`, `Server.Start`) or exact 1-indexed line ranges—all syntax-verified via `tree-sitter` before touching disk.
+- **Atomic File & Cross-File Symbol Moves (`move`):** Move/rename files or move a specific symbol from one file into another atomically, verifying syntax on both source and destination files.
+- **Atomic Multi-File Transactions (`apply --tx`):** Compose symbol and line-range edits across multiple files; rolls back all files cleanly if any file has a syntax error.
+- **Instant Syntax Verification (`check`):** Incremental mtime/inode-cached + parallel `-O3` `tree-sitter` verification across repositories.
+
+## v0.2 Speed Optimizations (v0.1 → v0.2)
+
+`v0.2` introduces thread-local `TSParser` pooling, `set_included_ranges` leaf-body skeleton skipping (with lossless full-parse fallback), `memchr` SIMD pre-filtering for `search`, largest-file-first Rayon work-stealing, 64 KB buffered stdout, `-O3 -march=native` C grammar builds, and full LTO.
+
+Measured on [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (`crates/`, median of 7 runs):
+
+| Operation | `v0.1` Latency | `v0.2` Latency | Speedup |
+| --- | --- | --- | --- |
+| `symedit outline crates/` (cold, 100% identical output) | 104.21 ms | **42.85 ms** | **2.43x faster** |
+| `symedit search crates/ --query search_slice` (cold) | 110.47 ms | **11.94 ms** | **9.25x faster** |
+| `symedit check crates/` (incremental mtime/inode cache) | 88.05 ms | **7.56 ms** | **11.65x faster** |
+| `symedit read searcher/mod.rs --symbol Searcher::search_slice` | 7.93 ms | **4.24 ms** | **1.87x faster** |
 
 ## Benchmarks (Before vs. After)
 
@@ -71,14 +85,21 @@ symedit --version
 # 1. Structural outline of a file or directory
 symedit outline src/ --json
 
-# 2. Read a single symbol's full implementation
+# 2. Read a single symbol OR a specific 1-indexed line range
 symedit read src/symbols.rs --symbol resolve_symbol --json
+symedit lines src/symbols.rs --start 1 --end 35 --number
 
 # 3. Search symbols across a repository
 symedit search src/ --query resolve_symbol --kind fn --json
 
-# 4. Replace a symbol atomically with pre-commit syntax verification
+# 4. Replace by symbol OR by line range (both syntax-verified before commit)
 symedit replace src/auth.rs --symbol AuthService::validate_token --code-file /tmp/new_fn.rs --json
+symedit replace-lines src/auth.rs --start 10 --end 14 --code 'const TIMEOUT: u64 = 30;' --json
+symedit delete-lines src/auth.rs --start 15 --end 18 --json
+
+# 5. Move an entire file OR move a specific symbol between two files atomically
+symedit move src/old_helpers.rs src/utils/helpers.rs --json
+symedit move src/monolith.rs src/utils/helpers.rs --symbol shared_helper --json
 
 # 5. Apply an atomic multi-file JSON transaction
 symedit apply --tx edits.json --json
