@@ -1,11 +1,13 @@
 ---
 name: symedit
-description: Semantic AST code exploration, line-range inspection, syntax-verified editing, and atomic file/symbol moves for Rust, Python, JS/TS, and Go. Use instead of full-file reads or brittle search/replace.
+description: Semantic AST code exploration, line-range inspection, syntax-verified editing, and checked file/symbol moves for Rust, Python, JS/TS, and Go. Use instead of full-file reads or brittle search/replace.
 ---
 
 # symedit
 
 Inspect code structure cheaply and apply syntax-verified atomic edits by symbol ID or line range.
+
+Use `--dry-run` before a multi-file change. Re-read after a conflict. Run project checks after syntax validation.
 
 ## Commands
 
@@ -33,12 +35,12 @@ Inspect code structure cheaply and apply syntax-verified atomic edits by symbol 
    symedit delete-lines  <file> --start 10 --end 15 --json
    ```
    Pass `--code-file <path>` or `--stdin` for multiline payloads, `--dry-run` to validate only.
-5. **Move file or move symbol across files atomically**:
+5. **Move file or move symbol across files**:
    ```bash
    symedit move <src-file> <dst-file> --json
    symedit move <src-file> <dst-file> --symbol <Id> --json
    ```
-6. **Multi-file atomic transaction** (rolls back all files on any syntax error):
+6. **Staged multi-file transaction** (rolls back all files on any syntax error):
    ```bash
    symedit apply --tx edits.json --json
    ```

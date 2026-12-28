@@ -20,49 +20,27 @@ Today's AI coding agents interact with codebases through tools designed for huma
 
 - **Progressive Disclosure (`outline`):** Return only symbol signatures, kinds, and line ranges before expanding specific bodies on demand.
 - **Symbol & Line-Range Addressing (`read`, `lines`, `replace`, `replace-lines`, `delete-lines`, `insert`, `delete`):** Target symbols by qualified ID (`AuthService::validate_token`, `Calculator.add`, `Server.Start`) or exact 1-indexed line ranges—all syntax-verified via `tree-sitter` before touching disk.
-- **Atomic File & Cross-File Symbol Moves (`move`):** Move/rename files or move a specific symbol from one file into another atomically, verifying syntax on both source and destination files.
-- **Atomic Multi-File Transactions (`apply --tx`):** Compose symbol and line-range edits across multiple files; rolls back all files cleanly if any file has a syntax error.
+- **Checked File & Cross-File Symbol Moves (`move`):** Move/rename files or move a specific symbol from one file into another, verifying syntax on both source and destination files.
+- **Staged Multi-File Transactions (`apply --tx`):** Compose symbol and line-range edits across multiple files; validates every file before committing any edit.
 - **Instant Syntax Verification (`check`):** Incremental mtime/inode-cached + parallel `-O3` `tree-sitter` verification across repositories.
 
-## v0.2 Speed Optimizations (v0.1 → v0.2)
+## Current behavior
 
-`v0.2` introduces thread-local `TSParser` pooling, `set_included_ranges` leaf-body skeleton skipping (with lossless full-parse fallback), `memchr` SIMD pre-filtering for `search`, largest-file-first Rayon work-stealing, 64 KB buffered stdout, `-O3 -march=native` C grammar builds, and full LTO.
+Edits retain Unix permission bits, including executable scripts. Writes reject symlink targets and whole-file moves refuse existing destinations. Transactions recheck content before replacement and report incomplete rollback if a concurrent edit prevents restoration.
 
-Measured on [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (`crates/`, median of 7 runs):
+Each file is replaced atomically. Cross-file rollback is best effort. Concurrent writers can still race a final check. Tree-sitter verifies syntax only. Run the compiler and tests after applying changes.
 
-| Operation | `v0.1` Latency | `v0.2` Latency | Speedup |
-| --- | --- | --- | --- |
-| `symedit outline crates/` (cold, 100% identical output) | 104.21 ms | **42.85 ms** | **2.43x faster** |
-| `symedit search crates/ --query search_slice` (cold) | 110.47 ms | **11.94 ms** | **9.25x faster** |
-| `symedit check crates/` (incremental mtime/inode cache) | 88.05 ms | **7.56 ms** | **11.65x faster** |
-| `symedit read searcher/mod.rs --symbol Searcher::search_slice` | 7.93 ms | **4.24 ms** | **1.87x faster** |
+**Verification** · 13 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/symedit/actions/workflows/test.yml)
 
-## Benchmarks (Before vs. After)
+## Measuring output
 
-### 1. Real-World Open-Source Benchmark (`BurntSushi/ripgrep`)
+The full source file produced 23,485 bytes, a grep with 12 context lines produced 597 and the complete symbol produced 1,833. A targeted grep returns a fragment. A symbol read returns the whole definition. Syntax checks and compiler type checks have different coverage.
 
-Measured using [`bench/benchmark_real.sh`](./bench/benchmark_real.sh) against [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (commit `496a9db`, release binary, estimated tokens at ~4 bytes/token):
-
-| Task | Before (Naive) | After (`symedit`) | Savings |
-| --- | --- | --- | --- |
-| Explore all `crates/**/*.rs` (`cat` vs `symedit outline`) | 49 ms, ~444,016 tokens | **129 ms, ~87,024 tokens** | **80.4% fewer tokens (5.1x)** |
-| Read `Searcher::search_slice` (`cat searcher/mod.rs` vs `symedit read`) | 11 ms, ~10,921 tokens | **25 ms, ~237 tokens** | **97.8% fewer tokens (46.1x)** |
-| Repo-wide symbol search (`symedit search 'search_slice'`) | — | **142 ms, ~96 tokens** | Targeted symbol hits only |
-| Full-repo AST syntax check (`symedit check crates/`) | — | **133 ms, ~6 tokens** | Instant syntax validation |
-
-### 2. Local Repo Benchmark (`symedit/src`)
-
-Measured on this repository's own `src/` directory using [`bench/benchmark.sh`](./bench/benchmark.sh):
-
-| Task | Before (Naive) | After (`symedit`) | Savings / Speedup |
-| --- | --- | --- | --- |
-| Explore `src/` (`cat src/*.rs` vs `symedit outline src/`) | 16 ms, ~11,401 tokens | **26 ms, ~1,140 tokens** | **90.0% fewer tokens (10.0x)** |
-| Inspect 1 function (`cat src/symbols.rs` vs `symedit read --symbol`) | 8 ms, ~4,956 tokens | **14 ms, ~325 tokens** | **93.4% fewer tokens (15.2x)** |
-| Syntax feedback (`cargo check` vs `symedit check src/`) | 8,287 ms | **16 ms** | **517x faster** |
+These are sample output sizes from a macOS release build. The scripts use Python 3 to measure elapsed time and bytes, check exit codes and estimate tokens at four bytes each. Measure full tasks separately to evaluate cost or success rates. [Earlier measurements](https://github.com/edumntg/symedit/blob/61b0b4e2fe7c3216bfc4dc743abf3299642f88d8/README.md#benchmarks-before-vs-after)
 
 ## Installation
 
-Requires Rust (`rustc` / `cargo` 1.75+).
+Requires a current stable Rust toolchain.
 
 ```bash
 git clone https://github.com/edumntg/symedit.git
@@ -97,14 +75,15 @@ symedit replace src/auth.rs --symbol AuthService::validate_token --code-file /tm
 symedit replace-lines src/auth.rs --start 10 --end 14 --code 'const TIMEOUT: u64 = 30;' --json
 symedit delete-lines src/auth.rs --start 15 --end 18 --json
 
-# 5. Move an entire file OR move a specific symbol between two files atomically
+# 5. Move an entire file OR move a specific symbol between two files
 symedit move src/old_helpers.rs src/utils/helpers.rs --json
 symedit move src/monolith.rs src/utils/helpers.rs --symbol shared_helper --json
 
-# 5. Apply an atomic multi-file JSON transaction
+# 6. Preview and apply a multi-file JSON transaction
+symedit apply --tx edits.json --dry-run --json
 symedit apply --tx edits.json --json
 
-# 6. Fast syntax verification
+# 7. Fast syntax verification
 symedit check src/ --json
 ```
 
@@ -148,7 +127,7 @@ Add a concise directive to your project's `AGENTS.md`, `CLAUDE.md`, or `.cursorr
 ```markdown
 - Use `symedit outline <path> --json` before reading whole source files.
 - Use `symedit read <file> --symbol <Id>` to inspect specific functions/methods.
-- Use `symedit replace|insert|delete|apply` for syntax-verified atomic edits (see `SKILL.md`).
+- Use `symedit replace|insert|delete|apply` for syntax-verified edits (see `SKILL.md`).
 ```
 
 ### 3. Custom Agent Harnesses (Python / TypeScript)
