@@ -128,7 +128,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Move/rename a file OR move a specific symbol between two files atomically
+    /// Move/rename a file OR move a specific symbol between two files with recovery
     Move {
         from: PathBuf,
         to: PathBuf,
@@ -140,7 +140,14 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Apply an atomic multi-file JSON transaction
+    /// Recover a trusted interrupted transaction from its coordinator directory
+    Recover {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Apply a recoverable multi-file JSON transaction
     Apply {
         #[arg(long)]
         tx: PathBuf,
@@ -448,6 +455,17 @@ fn run() -> Result<()> {
             }
             if !res.committed && !dry_run {
                 std::process::exit(2);
+            }
+        }
+        Commands::Recover { directory, dry_run } => {
+            let report = symedit::transaction::recover(&directory, dry_run)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{} (dry_run={})", report.action, dry_run);
+                for file in report.files {
+                    println!("  {}", file.display());
+                }
             }
         }
         Commands::Apply {

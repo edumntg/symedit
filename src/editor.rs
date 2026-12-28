@@ -1,13 +1,12 @@
 use crate::lang::SupportedLang;
 use crate::symbols::{extract_symbols_opts, resolve_symbol};
+use crate::transaction::{commit, Change};
 use crate::verify::{check_syntax, SyntaxDiagnostic};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -274,26 +273,18 @@ pub fn execute_transaction(
         });
     }
 
-    for item in &staged {
-        ensure_unchanged(&item.path, &item.original)?;
-    }
-    for (index, item) in staged.iter().enumerate() {
-        if let Err(err) = replace_checked(&item.path, &item.original, &item.updated) {
-            let mut failed = Vec::new();
-            for prev in staged[..index].iter().rev() {
-                if replace_checked(&prev.path, &prev.updated, &prev.original).is_err() {
-                    failed.push(prev.path.display().to_string());
-                }
-            }
-            if !failed.is_empty() {
-                return Err(err).context(format!("Rollback incomplete for {}", failed.join(", ")));
-            }
-            return Err(err).context(format!(
-                "Failed committing '{}', prior edits rolled back",
-                item.path.display()
-            ));
-        }
-    }
+    let changes = staged
+        .iter_mut()
+        .map(|item| {
+            Change::new(
+                &item.path,
+                Some(std::mem::take(&mut item.original)),
+                Some(std::mem::take(&mut item.updated)),
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    commit(changes)?;
 
     Ok(TransactionResult {
         committed: true,
@@ -302,7 +293,7 @@ pub fn execute_transaction(
     })
 }
 
-/// Move an entire file OR move a specific symbol from `src` to `dst` atomically with syntax verification.
+/// Move an entire file OR move a specific symbol from `src` to `dst` with syntax verification and recovery.
 pub fn execute_move(
     src: &Path,
     dst: &Path,
@@ -353,13 +344,10 @@ pub fn execute_move(
                 if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
-                // A no-clobber persist also works across filesystems.
-                ensure_unchanged(src, &content)?;
-                create_new(dst, &content, Some(fs::metadata(src)?.permissions()))?;
-                if let Err(err) = fs::remove_file(src) {
-                    fs::remove_file(dst).context("Move failed and destination rollback failed")?;
-                    return Err(err.into());
-                }
+                commit(vec![
+                    Change::new(dst, None, Some(content.clone()), Some(src))?,
+                    Change::new(src, Some(content), None, None)?,
+                ])?;
             }
             Ok(MoveResult {
                 committed: !dry_run,
@@ -372,7 +360,7 @@ pub fn execute_move(
             })
         }
         Some(sym_id) => {
-            // Cross-file atomic symbol move
+            // Recoverable cross-file symbol move
             let src_lang = SupportedLang::require_from_path(src)?;
             let dst_lang = SupportedLang::require_from_path(dst)?;
             let src_orig = fs::read_to_string(src)
@@ -431,24 +419,10 @@ pub fn execute_move(
             if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            ensure_unchanged(src, &src_orig)?;
-            if dst_exs {
-                replace_checked(dst, &dst_orig, &dst_updated)?;
-            } else {
-                create_new(dst, &dst_updated, None)?;
-            }
-            if let Err(err) = replace_checked(src, &src_orig, &src_updated) {
-                if dst_exs {
-                    replace_checked(dst, &dst_updated, &dst_orig)
-                        .context("Move failed and destination rollback failed")?;
-                } else {
-                    ensure_unchanged(dst, &dst_updated)?;
-                    fs::remove_file(dst).context("Move failed and destination rollback failed")?;
-                }
-                return Err(err).context(
-                    "Failed committing source file during symbol move; rolled back destination",
-                );
-            }
+            commit(vec![
+                Change::new(dst, dst_exs.then_some(dst_orig), Some(dst_updated), None)?,
+                Change::new(src, Some(src_orig), Some(src_updated), None)?,
+            ])?;
 
             Ok(MoveResult {
                 committed: true,
@@ -463,58 +437,18 @@ pub fn execute_move(
     }
 }
 
-fn create_new(path: &Path, content: &str, mode: Option<fs::Permissions>) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(parent_dir(path))?;
-    tmp.write_all(content.as_bytes())?;
-    if let Some(mode) = mode {
-        tmp.as_file().set_permissions(mode)?;
-    }
-    tmp.persist_noclobber(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-fn ensure_unchanged(path: &Path, expected: &str) -> Result<()> {
-    if path.is_symlink() || fs::read(path)? != expected.as_bytes() {
-        bail!(
-            "File changed during edit or is a symlink: {}",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-fn replace_checked(path: &Path, original: &str, updated: &str) -> Result<()> {
-    write_file(path, updated, Some(original))
-}
-
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    write_file(path, content, None)
-}
-
-fn write_file(path: &Path, content: &str, expected: Option<&str>) -> Result<()> {
-    if path.is_symlink() {
-        bail!("Refusing to replace symbolic link '{}'", path.display());
-    }
-    let mut tmp = NamedTempFile::new_in(parent_dir(path))?;
-    tmp.write_all(content.as_bytes())?;
-    tmp.flush()?;
-    if let Some(original) = expected {
-        ensure_unchanged(path, original)?;
-    }
-    if path.try_exists()? {
-        tmp.as_file()
-            .set_permissions(fs::metadata(path)?.permissions())?;
-        tmp.persist(path).map_err(|e| e.error)?;
+    let original = if path.try_exists()? {
+        Some(fs::read_to_string(path)?)
     } else {
-        tmp.persist_noclobber(path).map_err(|e| e.error)?;
-    }
-    Ok(())
+        None
+    };
+    commit(vec![Change::new(
+        path,
+        original,
+        Some(content.into()),
+        None,
+    )?])
 }
 
 #[cfg(test)]
@@ -526,7 +460,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file.py");
         fs::write(&file, "newer").unwrap();
-        assert!(replace_checked(&file, "older", "ours").is_err());
+        let edit = Change::new(&file, Some("older".into()), Some("ours".into()), None).unwrap();
+        assert!(commit(vec![edit]).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), "newer");
     }
 }

@@ -26,11 +26,11 @@ Today's AI coding agents interact with codebases through tools designed for huma
 
 ## Current behavior
 
-Edits retain Unix permission bits, including executable scripts. Writes reject symlink targets and whole-file moves refuse existing destinations. Transactions recheck content before replacement and report incomplete rollback if a concurrent edit prevents restoration.
+On Linux and macOS, writers lock affected directories in a consistent order, stage and sync the new contents, then recheck files before replacement. Writes preserve Unix rwx permissions, reject symlinks and hard links, and refuse to overwrite a whole-file move destination. Multi-file edits and moves journal the original and proposed contents before publishing. A failed write triggers rollback.
 
-Each file is replaced atomically. Cross-file rollback is best effort. Concurrent writers can still race a final check. Tree-sitter verifies syntax only. Run the compiler and tests after applying changes.
+Each replacement is atomic. Readers can see intermediate states across files, and programs ignoring advisory locks can race a final check. Tree-sitter verifies syntax only. Run the compiler and tests after applying changes.
 
-**Verification** · 13 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/symedit/actions/workflows/test.yml)
+**Verification** · [Interruption and rollback tests](src/transaction.rs) · [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/symedit/actions/workflows/test.yml)
 
 ## Measuring output
 
@@ -86,6 +86,17 @@ symedit apply --tx edits.json --json
 # 7. Fast syntax verification
 symedit check src/ --json
 ```
+
+### Recovering after interruption
+
+A pending `.symedit-transaction.json` blocks new writes in participating directories. A secondary directory points to the coordinator. Inspect only journals from your own trusted edits. They contain absolute paths and full file contents. Keep the journal and `.symedit-stage-*` files out of version control.
+
+```bash
+symedit recover src --dry-run --json
+symedit recover src --json
+```
+
+Use the coordinator directory reported by the command. Recovery rolls back an interrupted publication and only cleans up a prepared, committed or already restored transaction. If any file differs from both recorded versions, recovery stops before replacing files. Preserve external edits separately and reconcile the conflict before retrying. A dry run checks the recovery plan without writing.
 
 ## Testing & Verification
 
