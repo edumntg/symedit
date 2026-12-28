@@ -87,6 +87,12 @@ symedit apply --tx edits.json --json
 symedit check src/ --json
 ```
 
+### Repeated edits and multi-file latency
+
+When every requested change already matches disk, `apply` still checks locks, pending transactions, permissions and contents, then skips staging and replacement. For mixed batches all files participate in the conflict checks. Independent syntax checks, stages and peer markers are prepared in parallel, while publication and rollback retain deterministic order. A transaction confined to one directory can start directly in the durable applying phase because it has no peer markers.
+
+For example, run `symedit apply --tx edits.json --json` twice with an idempotent replacement. The second call leaves the original file identity intact. This does not make insertions idempotent.
+
 ### Recovering after interruption
 
 A pending `.symedit-transaction.json` blocks new writes in participating directories. A secondary directory points to the coordinator. Inspect only journals from your own trusted edits. They contain absolute paths and full file contents. Keep the journal and `.symedit-stage-*` files out of version control.

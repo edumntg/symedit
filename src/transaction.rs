@@ -1,6 +1,7 @@
 //! Recoverable multi-file edits. Directory locks serialize cooperating writers.
 //! Renames are atomic per file. Readers can observe intermediate states.
 use anyhow::{bail, ensure, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -170,9 +171,10 @@ fn lock(changes: &[Change]) -> Result<Locks> {
 }
 
 fn sync_dirs(locks: &Locks) -> Result<()> {
-    for dir in locks.values() {
-        dir.sync_all()?;
+    if locks.len() == 1 {
+        return Ok(locks.values().next().unwrap().sync_all()?);
     }
+    locks.par_iter().try_for_each(|(_, dir)| dir.sync_all())?;
     Ok(())
 }
 
@@ -252,15 +254,25 @@ impl Journal {
             }
         }
         let primary = self.coordinator();
-        for dir in locks.keys() {
-            let marker = dir.join(JOURNAL);
-            if marker != primary && marker.try_exists()? {
-                fs::remove_file(marker)?;
+        let coordinator = primary.parent().unwrap();
+        // A retry after an interrupted unlink must sync even absent peers.
+        // Keep the primary until every secondary directory is durable.
+        let drop_peer = |(dir, lock): (&PathBuf, &File)| -> Result<()> {
+            if dir != coordinator {
+                let marker = dir.join(JOURNAL);
+                if marker.try_exists()? {
+                    fs::remove_file(marker)?;
+                }
+                lock.sync_all()?;
             }
+            Ok(())
+        };
+        if locks.len() > 1 {
+            locks.par_iter().try_for_each(drop_peer)?;
         }
-        sync_dirs(locks)?;
-        fs::remove_file(primary)?;
-        sync_dirs(locks)
+        fs::remove_file(&primary)?;
+        locks[coordinator].sync_all()?;
+        Ok(())
     }
 
     fn restore(&mut self, locks: &Locks, count: usize, dry_run: bool) -> Result<()> {
@@ -311,38 +323,61 @@ fn commit_with(mut changes: Vec<Change>, after_write: impl Fn(usize) -> Result<(
             dir.display()
         );
     }
-    let mut files = Vec::new();
-    for c in &mut changes {
+    // Validate before skipping no-ops. Never let an idempotent operation
+    // bypass stale data, permission checks, directory locks or peer markers.
+    for c in &changes {
         ensure!(
             c.matches(&c.before)?,
             "File changed during edit: {}",
             c.path.display()
         );
+    }
+    if changes.iter().all(|c| c.before == c.after) {
+        return Ok(());
+    }
+    fn stage(c: &mut Change) -> Result<Option<NamedTempFile>> {
         let staged = c.stage(&c.after)?;
         c.staged = staged
             .as_ref()
             .map(|f| f.path().file_name().unwrap().to_string_lossy().into_owned());
-        files.push(staged);
+        Ok(staged)
     }
+    // Indexed parallel collection preserves publication order. All stages
+    // must be durable before the coordinator allows any replacements.
+    let mut files = if changes.len() == 1 {
+        vec![stage(&mut changes[0])?]
+    } else {
+        changes
+            .par_iter_mut()
+            .map(stage)
+            .collect::<Result<Vec<_>>>()?
+    };
     if changes.len() == 1 {
         changes[0].publish(files.pop().unwrap(), &changes[0].before)?;
         return sync_dirs(&locks);
     }
     let mut tx = Journal {
         changes,
-        phase: Phase::Preparing,
+        phase: if locks.len() == 1 {
+            Phase::Applying
+        } else {
+            Phase::Preparing
+        },
     };
     let primary = tx.coordinator();
     write_record(&primary, &tx, false)?;
     let mut written = 0;
     let result = (|| -> Result<()> {
-        for dir in locks.keys() {
-            let marker = dir.join(JOURNAL);
-            if marker != primary {
-                write_record(&marker, &primary, false)?;
-            }
+        if tx.phase == Phase::Preparing {
+            locks.par_iter().try_for_each(|(dir, _)| -> Result<()> {
+                let marker = dir.join(JOURNAL);
+                if marker != primary {
+                    write_record(&marker, &primary, false)?;
+                }
+                Ok(())
+            })?;
+            tx.set_phase(Phase::Applying)?;
         }
-        tx.set_phase(Phase::Applying)?;
         for (c, file) in tx.changes.iter().zip(files) {
             c.publish(file, &c.before)?;
             written += 1;
@@ -565,5 +600,74 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("first.py")).unwrap(), "old");
         assert_eq!(fs::read_to_string(other).unwrap(), "theirs");
         assert!(!root.join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn unchanged_files_are_validated_and_keep_their_identity() {
+        let dir = fixture();
+        let path = dir.path().join("first.py");
+        let unchanged =
+            || Change::new(&path, Some("old".into()), Some("old".into()), None).unwrap();
+        let handle = File::open(&path).unwrap();
+        commit_with(vec![unchanged()], |_| panic!("published a no-op")).unwrap();
+        fs::write(&path, "external").unwrap();
+        let mut original = String::new();
+        std::io::Read::read_to_string(&mut &handle, &mut original).unwrap();
+        assert_eq!(original, "external");
+        assert!(commit(vec![unchanged()]).is_err());
+        assert!(!dir.path().join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn same_directory_uses_a_durable_applying_record_before_publication() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::write(root.join("second.py"), "old").unwrap();
+        let mut changes = pair(root);
+        changes[1].path = root.canonicalize().unwrap().join("second.py");
+        let err = commit_with(changes, |i| {
+            let record: Journal = serde_json::from_slice(&record_bytes(&root.join(JOURNAL))?)?;
+            assert!(record.phase == Phase::Applying);
+            assert_eq!(i, 1);
+            bail!("stop before second replacement")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("stop before second"));
+        for f in ["first.py", "second.py"] {
+            assert_eq!(fs::read_to_string(root.join(f)).unwrap(), "old");
+        }
+        assert!(!root.join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn many_directories_rollback_in_publication_order_without_orphans() {
+        let root = tempfile::tempdir().unwrap();
+        let mut changes = Vec::new();
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let dir = root.path().join(format!("part{i}"));
+            fs::create_dir(&dir).unwrap();
+            let file = dir.join("main.py");
+            fs::write(&file, "old").unwrap();
+            changes
+                .push(Change::new(&file, Some("old".into()), Some(format!("v{i}")), None).unwrap());
+            files.push(file);
+        }
+        let err = commit_with(changes, |i| {
+            assert_eq!(
+                fs::read_to_string(&files[i - 1]).unwrap(),
+                format!("v{}", i - 1)
+            );
+            if i == 6 {
+                bail!("injected");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("injected"));
+        for file in files {
+            assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+            assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        }
     }
 }

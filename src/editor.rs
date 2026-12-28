@@ -3,6 +3,7 @@ use crate::symbols::{extract_symbols_opts, resolve_symbol};
 use crate::transaction::{commit, Change};
 use crate::verify::{check_syntax, SyntaxDiagnostic};
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -230,10 +231,9 @@ pub fn execute_transaction(
         result: FileEditResult,
     }
 
-    let mut staged = Vec::new();
-    let mut verification_failed = false;
-
-    for (path, ops) in grouped {
+    // Each file keeps its ordered operations. Collect all preflight results
+    // in path order so the same input always reports the same first error.
+    let prepare = |(path, ops): (PathBuf, Vec<EditOp>)| -> Result<StagedFile> {
         let lang = SupportedLang::require_from_path(&path)?;
         let original = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read '{}'", path.display()))?;
@@ -246,11 +246,7 @@ pub fn execute_transaction(
             Vec::new()
         };
 
-        if verify && !diagnostics.is_empty() {
-            verification_failed = true;
-        }
-
-        staged.push(StagedFile {
+        Ok(StagedFile {
             result: FileEditResult {
                 file: path.display().to_string(),
                 ops_applied: ops.len(),
@@ -262,10 +258,22 @@ pub fn execute_transaction(
             path,
             original,
             updated,
-        });
-    }
+        })
+    };
 
-    if verification_failed || dry_run {
+    let mut staged = if grouped.len() == 1 {
+        vec![prepare(grouped.into_iter().next().unwrap())?]
+    } else {
+        let ordered: Vec<_> = grouped.into_iter().collect();
+        ordered
+            .into_par_iter()
+            .map(prepare)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    if dry_run || staged.iter().any(|s| !s.result.diagnostics.is_empty()) {
         return Ok(TransactionResult {
             committed: false,
             dry_run,
@@ -454,6 +462,36 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_preflight_preserves_file_and_operation_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = |name: &str, code: &str| FileEditBatch {
+            file: dir.path().join(name),
+            ops: vec![EditOp::ReplaceLines {
+                start_line: 1,
+                end_line: 1,
+                code: code.to_owned(),
+            }],
+        };
+        for name in ["a.py", "z.py"] {
+            fs::write(dir.path().join(name), "x = 1\n").unwrap();
+        }
+        let mut tx = Transaction {
+            edits: vec![edit("z.py", "x = 2"), edit("a.py", "x = ("), edit("z.py", "x = (")],
+        };
+        let result = execute_transaction(&tx, true, false).unwrap();
+        assert!(!result.committed);
+        assert!(result.files[0].file.ends_with("a.py"));
+        assert_eq!(result.files[1].ops_applied, 2);
+        assert!(result.files.iter().all(|f| !f.diagnostics.is_empty()));
+        for name in ["a.py", "z.py"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), "x = 1\n");
+        }
+        tx.edits.extend([edit("a.py", "x = 3"), edit("z.py", "x = 4")]);
+        assert!(execute_transaction(&tx, true, false).unwrap().committed);
+        assert_eq!(fs::read_to_string(dir.path().join("z.py")).unwrap(), "x = 4\n");
+    }
 
     #[test]
     fn stale_snapshot_does_not_overwrite_newer_content() {
