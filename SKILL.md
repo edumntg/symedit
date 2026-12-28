@@ -50,6 +50,8 @@ Use `--dry-run` before a multi-file change. Re-read after a conflict. Run projec
    symedit check <file-or-dir> [--no-cache] --json
    ```
 
+If a pending transaction blocks edits, inspect your own trusted coordinator with `symedit recover <dir> --dry-run --json`. Review paths and conflicts before `symedit recover <dir> --json`. Keep journals private. Recovery can restore multiple files. Other readers may see intermediate states.
+
 ## Exit Codes
 
 - `0`: Success (`"committed": true` for writes).
