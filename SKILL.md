@@ -9,7 +9,7 @@ Inspect code structure cheaply and apply syntax-verified atomic edits by symbol 
 
 Use `--dry-run` before a multi-file change. Re-read after a conflict. Run project checks after syntax validation.
 
-Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment use `replace FILE --symbol ID --old TEXT --code NEW`. For multiline edits pipe real line breaks with `--stdin`. The local MCP tools are `symedit_read` and `symedit_replace` (preview by default).
+Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment use `replace FILE --symbol ID --old TEXT --code NEW`. For multiline edits pipe real line breaks with `--stdin`. For a whole definition use `--lines-json` with a JSON array of lines relative to the first line. For local MCP use `symedit_read` and `symedit_preview` for read-only work. Only `symedit_replace` can commit (explicit `dry_run: false`, subject to client approval).
 
 ## Commands
 

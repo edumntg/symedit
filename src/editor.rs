@@ -16,6 +16,10 @@ pub enum EditOp {
         symbol: String,
         code: String,
     },
+    ReplaceIndented {
+        symbol: String,
+        lines: Vec<String>,
+    },
     ReplaceWithin {
         symbol: String,
         old: String,
@@ -152,6 +156,24 @@ pub fn apply_ops_in_memory(lang: SupportedLang, source: &str, ops: &[EditOp]) ->
 
     for op in ops {
         match op {
+            EditOp::ReplaceIndented { symbol, lines } => {
+                anyhow::ensure!(!lines.is_empty() && lines.iter().all(|s| !s.contains(['\n','\r'])),
+                    "Provide a nonempty array, one string per line");
+                let symbols = extract_symbols_opts(lang, &current, false)?;
+                let target = resolve_symbol(&symbols, symbol)?;
+                let prefix = current[..target.start_byte].rsplit('\n').next().unwrap();
+                anyhow::ensure!(prefix.trim().is_empty(), "Target starts mid-line. Use --old or literal --code instead");
+                let nl = if current.split_once('\n').is_some_and(|(line,_)| line.ends_with('\r')) { "\r\n" } else { "\n" };
+                let mut code = lines[0].clone();
+                for line in &lines[1..] {
+                    code.push_str(nl);
+                    if !line.is_empty() {
+                        code.push_str(prefix);
+                        code.push_str(line);
+                    }
+                }
+                current.replace_range(target.start_byte..target.end_byte, &code);
+            }
             EditOp::ReplaceWithin { symbol, old, code } => {
                 anyhow::ensure!(!old.is_empty(), "The target snippet cannot be empty");
                 let symbols = extract_symbols_opts(lang, &current, false)?;

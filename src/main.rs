@@ -69,6 +69,9 @@ enum Commands {
         /// Replace just one exact, unique snippet inside the target definition
         #[arg(long)]
         old: Option<String>,
+        /// JSON array of lines, relative to the symbol indentation. Retains CRLF.
+        #[arg(long, conflicts_with_all=["old","code","code_file","stdin"])]
+        lines_json: Option<String>,
         #[arg(long)]
         symbol: String,
         #[arg(long)]
@@ -335,6 +338,7 @@ fn run() -> Result<()> {
         Commands::Replace {
             file,
             old,
+            lines_json,
             symbol,
             code,
             code_file,
@@ -342,23 +346,17 @@ fn run() -> Result<()> {
             no_verify,
             dry_run,
         } => {
-            let new_code = load_code(code, code_file, stdin)?;
-            let tx = Transaction {
-                edits: vec![FileEditBatch {
-                    file,
-                    ops: vec![match old {
-                        Some(old) => EditOp::ReplaceWithin {
-                            symbol,
-                            old,
-                            code: new_code,
-                        },
-                        None => EditOp::Replace {
-                            symbol,
-                            code: new_code,
-                        },
-                    }],
-                }],
+            let op = if let Some(json) = lines_json {
+                let lines = serde_json::from_str(&json).context("--lines-json expects an array of strings")?;
+                EditOp::ReplaceIndented {symbol, lines}
+            } else {
+                let code = load_code(code, code_file, stdin)?;
+                match old {
+                    Some(old) => EditOp::ReplaceWithin {symbol,old,code},
+                    None => EditOp::Replace {symbol,code},
+                }
             };
+            let tx = Transaction {edits: vec![FileEditBatch {file, ops: vec![op]}]};
             let res = execute_transaction(&tx, !no_verify, dry_run)?;
             emit_tx_result(&res, json)?;
             if !res.committed && (!dry_run || res.files.iter().any(|f| !f.diagnostics.is_empty())) {
@@ -711,7 +709,7 @@ fn load_code(code: Option<String>, code_file: Option<PathBuf>, use_stdin: bool) 
     }
     if let Some(c) = code {
         if c.contains("\\n") && !c.contains('\n') {
-            eprintln!("Hint: --code keeps literal backslashes. For multiple lines use --stdin with a quoted heredoc, or --code-file PATH.");
+            eprintln!("Hint: --code keeps literal backslashes. For multiple lines use --lines-json, --stdin with a quoted heredoc, or --code-file PATH.");
         }
         return Ok(c);
     }

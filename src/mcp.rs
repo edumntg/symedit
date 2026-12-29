@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use symedit::{
-    editor::{execute_transaction, EditOp, FileEditBatch, Transaction},
+    editor::{apply_ops_in_memory, execute_transaction, EditOp, FileEditBatch, Transaction},
     lang::SupportedLang,
     symbols::{extract_symbols_opts, resolve_read, suggestions},
 };
@@ -21,10 +21,12 @@ fn schemas() -> Value {
     let mut edit = common;
     edit["code"] = json!({"type":"string","description":"New content, with real line breaks"});
     edit["old"] = json!({"type":"string","minLength":1,"description":"Unique literal within the definition. Omit to replace the whole definition."});
+    let preview_args = edit.clone();
     edit["dry_run"] = json!({"type":"boolean","default":true});
     json!({"tools":[
         {"name":"symedit_read","description":"Read a symbol. A missing symbol returns ranked suggestions.","inputSchema":{"type":"object","properties":read,"required":["file","symbol"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
-        {"name":"symedit_replace","description":"Preview a syntax-checked exact symbol or snippet edit. Set dry_run to false to write.","inputSchema":{"type":"object","properties":edit,"required":["file","symbol","code"],"additionalProperties":false}}
+        {"name":"symedit_preview","description":"Validate an exact edit in memory. Returns original and replacement text for review. Never writes.","inputSchema":{"type":"object","properties":preview_args,"required":["file","symbol","code"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"symedit_replace","description":"Preview a syntax-checked exact symbol or snippet edit. Set dry_run to false to write.","inputSchema":{"type":"object","properties":edit,"required":["file","symbol","code"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}}
     ]})
 }
 
@@ -97,7 +99,12 @@ fn invoke(root: &Path, params: &Value) -> Result<(Value, bool)> {
                 )),
             }
         }
-        Some("symedit_replace") => {
+        Some(tool @ ("symedit_preview" | "symedit_replace")) => {
+            let readonly = tool == "symedit_preview";
+            ensure!(
+                !readonly || args.get("dry_run").is_none(),
+                "Preview never accepts dry_run"
+            );
             ensure!(
                 !args.get("old").is_some_and(Value::is_null),
                 "Omit old or specify a non-empty string"
@@ -110,10 +117,28 @@ fn invoke(root: &Path, params: &Value) -> Result<(Value, bool)> {
                 dry_run,
             } = serde_json::from_value(args)?;
             let file = local(root, &file)?;
+            let lookup = readonly.then(|| symbol.clone());
             let op = match old {
                 Some(old) => EditOp::ReplaceWithin { symbol, old, code },
                 None => EditOp::Replace { symbol, code },
             };
+            if let Some(lookup) = lookup {
+                // This tool has no path to a filesystem write, even on invalid input.
+                let lang = SupportedLang::require_from_path(&file)?;
+                let src = fs::read_to_string(&file)?;
+                let updated = apply_ops_in_memory(lang, &src, std::slice::from_ref(&op))?;
+                let diagnostics = symedit::verify::check_syntax(lang, &updated)?;
+                let syms = extract_symbols_opts(lang, &src, false)?;
+                let target = symedit::symbols::resolve_symbol(&syms, &lookup)?;
+                let before = &src[target.start_byte..target.end_byte];
+                let after =
+                    &updated[target.start_byte..updated.len() - (src.len() - target.end_byte)];
+                return Ok((
+                    json!({"id":target.id, "start_line":target.start_line, "before":before,"after":after,
+                    "verified":diagnostics.is_empty(),"diagnostics":diagnostics,"committed":false}),
+                    !diagnostics.is_empty(),
+                ));
+            }
             let tx = Transaction {
                 edits: vec![FileEditBatch {
                     file,
