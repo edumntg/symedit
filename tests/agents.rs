@@ -165,7 +165,7 @@ fn mcp_roundtrip_previews_validates_and_contains_writes() {
     assert_eq!(res.len(), 10);
     assert!(res[0]["error"].is_object());
     assert_eq!(res[1]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(res[2]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(res[2]["result"]["tools"].as_array().unwrap().len(), 3);
     for n in [3, 4, 6] {
         assert_eq!(res[n]["result"]["isError"], true)
     }

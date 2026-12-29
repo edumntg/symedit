@@ -21,6 +21,14 @@ PY
 
 Use one input source. `--code` preserves literal backslashes. Prefer `--stdin`, `--code-file -` or `--code-file patch.py` for multiple lines. Partial replacement requires exactly one occurrence inside the symbol, including any indentation in the matched text. The transaction equivalent is `{"op":"replace_within","symbol":"Calculator.total","old":"return x","code":"return x + tax"}`.
 
+For a whole definition, pass one JSON string per line to avoid shell newline escapes. Keep the first line flush left. Further lines are relative to its original indentation. Blank lines stay empty. A CRLF file retains CRLF.
+
+```bash
+symedit replace app.py --symbol Calculator.total --lines-json '["def total(self):","    return sum(self.items)"]' --dry-run
+```
+
+This mode requires a symbol starting on its own line. The transaction operation is `replace_indented` with a `lines` array. In JS and TS declarations such as `export const a = () => 1, b = () => 2`, a symbol covers its own declarator only. Use `--old` for an inline fragment.
+
 ### MCP over stdio
 
 Register `symedit mcp --root /absolute/path/to/project` as a local stdio server. Use a trusted checkout. The server rejects absolute paths, parent traversal and symlinks. It runs with your operating system permissions.
@@ -29,7 +37,9 @@ Register `symedit mcp --root /absolute/path/to/project` as a local stdio server.
 {"mcpServers":{"symedit":{"command":"symedit","args":["mcp","--root","/absolute/path/to/project"]}}}
 ```
 
-The `symedit_read` tool accepts `file`, `symbol` and optional `fuzzy`. Use `symedit_replace` with `file`, `symbol`, `code` and optional `old`. Writes default to a syntax-checked dry run. To commit, repeat the request with `"dry_run":false`. Inspect `isError` and `structuredContent` before proceeding. Run the project tests after a successful edit.
+Use `symedit_preview` to review a change in a read-only client. Pass `file`, `symbol`, `code` and optionally `old`. It returns `before`, `after`, `verified` and diagnostics without writing or accepting a write flag. Syntax checks do not replace project tests.
+
+The `symedit_read` tool accepts `file`, `symbol` and optional `fuzzy`. Use `symedit_replace` with `file`, `symbol`, `code` and optional `old`. Writes default to a syntax-checked dry run. To commit, repeat the request with `"dry_run":false`. The client can require approval for this tool even on a dry run. Inspect `isError` and `structuredContent` before proceeding. Run the project tests after a successful edit.
 
 [Agent workflow tests](tests/agents.rs) · [CI](https://github.com/edumntg/symedit/actions/workflows/test.yml)
 

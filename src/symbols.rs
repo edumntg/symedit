@@ -550,8 +550,12 @@ fn visit_js_ts_node(
                 let mut inner = Vec::new();
                 visit_js_ts_node(lang, child, source, parent_id, include_docs, &mut inner);
                 for mut sym in inner {
-                    sym.start_byte = node.start_byte();
-                    sym.start_line = node.start_position().row + 1;
+                    // A single declaration owns its export. A declarator in a list
+                    // must never consume the prefix or any of its siblings.
+                    if sym.start_byte == child.start_byte() {
+                        sym.start_byte = node.start_byte();
+                        sym.start_line = node.start_position().row + 1;
+                    }
                     out.push(sym);
                 }
             }
@@ -635,6 +639,8 @@ fn visit_js_ts_node(
             }
         }
         "lexical_declaration" | "variable_declaration" => {
+            let shared = node.named_children(&mut node.walk())
+                .filter(|x| x.kind() == "variable_declarator").nth(1).is_some();
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "variable_declarator" {
@@ -644,6 +650,7 @@ fn visit_js_ts_node(
                     ) {
                         if val.kind() == "arrow_function" || val.kind() == "function_expression" {
                             let name = text_of(name_node, source).to_string();
+                            let node = if shared { child } else { node };
                             let sig = extract_signature(node, source, None, false);
                             out.push(make_symbol(
                                 lang,
