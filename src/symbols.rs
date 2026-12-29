@@ -76,6 +76,50 @@ fn ids_match_normalized(a: &str, b: &str) -> bool {
     }
 }
 
+/// Rank likely targets without changing the identity used for mutations.
+pub fn suggestions<'a>(symbols: &'a [Symbol], query: &str) -> Vec<&'a Symbol> {
+    let mut ranked = ranked_candidates(symbols, query);
+    ranked.truncate(5);
+    ranked.into_iter().map(|(_, s)| s).collect()
+}
+
+fn ranked_candidates<'a>(symbols: &'a [Symbol], query: &str) -> Vec<(usize, &'a Symbol)> {
+    let normalize = |s: &str| s.replace("::", ".").to_lowercase();
+    if query.is_empty() || query.len() > 256 {
+        return vec![];
+    }
+    let id = normalize(query);
+    let leaf = id.rsplit('.').next().unwrap();
+    let mut results: Vec<_> = flatten_symbols(symbols)
+        .into_iter()
+        .filter(|s| s.id.len() <= 512)
+        .map(|s| {
+            let by_id = strsim::levenshtein(&id, &normalize(&s.id));
+            let by_name = strsim::levenshtein(leaf, &normalize(&s.name));
+            (by_id.min(by_name), s)
+        })
+        .collect();
+    results.sort_by(|(a, x), (b, y)| (a, &x.id, x.start_byte).cmp(&(b, &y.id, y.start_byte)));
+    results
+}
+
+/// Approximation is opt-in for reads only. Never guess between equally likely definitions.
+pub fn resolve_read<'a>(symbols: &'a [Symbol], query: &str, fuzzy: bool) -> Result<&'a Symbol> {
+    let exact = resolve_symbol(symbols, query);
+    if exact.is_ok() || !fuzzy {
+        return exact;
+    }
+    let ranked = ranked_candidates(symbols, query);
+    if let Some(&(distance, best)) = ranked.first() {
+        if distance <= (best.name.chars().count() / 3).clamp(1, 3)
+            && ranked.get(1).is_none_or(|(d, _)| *d > distance)
+        {
+            return Ok(best);
+        }
+    }
+    exact
+}
+
 pub fn resolve_symbol<'a>(symbols: &'a [Symbol], query: &str) -> Result<&'a Symbol> {
     let flat = flatten_symbols(symbols);
 
@@ -131,9 +175,12 @@ pub fn resolve_symbol<'a>(symbols: &'a [Symbol], query: &str) -> Result<&'a Symb
         return Ok(hit);
     }
 
-    let available: Vec<&str> = flat.iter().take(15).map(|s| s.id.as_str()).collect();
+    let available: Vec<&str> = suggestions(symbols, query)
+        .into_iter()
+        .map(|s| s.id.as_str())
+        .collect();
     bail!(
-        "Symbol '{}' not found. Available symbols: [{}]",
+        "Symbol '{}' not found. Closest symbols: [{}]",
         query,
         available.join(", ")
     );

@@ -6,6 +6,34 @@
 
 ---
 
+## Editing with an agent
+
+Read-only lookups accept `--fuzzy` for a unique close match. Inspect the returned ID before writing. A missing symbol now suggests up to five names. Edits always require an exact ID or an unambiguous short name.
+
+```bash
+symedit read app.py --symbol Calculator.totl --fuzzy --json
+symedit replace app.py --symbol Calculator.total --old 'return x' --code 'return x + tax' --dry-run
+symedit replace app.py --symbol calculate --stdin <<'PY'
+def calculate(value):
+    return value * 2
+PY
+```
+
+Use one input source. `--code` preserves literal backslashes. Prefer `--stdin`, `--code-file -` or `--code-file patch.py` for multiple lines. Partial replacement requires exactly one occurrence inside the symbol, including any indentation in the matched text. The transaction equivalent is `{"op":"replace_within","symbol":"Calculator.total","old":"return x","code":"return x + tax"}`.
+
+### MCP over stdio
+
+Register `symedit mcp --root /absolute/path/to/project` as a local stdio server. Use a trusted checkout. The server rejects absolute paths, parent traversal and symlinks. It runs with your operating system permissions.
+
+```json
+{"mcpServers":{"symedit":{"command":"symedit","args":["mcp","--root","/absolute/path/to/project"]}}}
+```
+
+The `symedit_read` tool accepts `file`, `symbol` and optional `fuzzy`. Use `symedit_replace` with `file`, `symbol`, `code` and optional `old`. Writes default to a syntax-checked dry run. To commit, repeat the request with `"dry_run":false`. Inspect `isError` and `structuredContent` before proceeding. Run the project tests after a successful edit.
+
+[Agent workflow tests](tests/agents.rs) · [CI](https://github.com/edumntg/symedit/actions/workflows/test.yml)
+
+
 ## Why This Exists
 
 Today's AI coding agents interact with codebases through tools designed for humans: `cat`, `grep`, line-range reads, and literal string-matching `search/replace`. This creates three massive bottlenecks:
