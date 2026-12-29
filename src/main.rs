@@ -69,8 +69,17 @@ enum Commands {
         /// Replace just one exact, unique snippet inside the target definition
         #[arg(long)]
         old: Option<String>,
+        /// Require the symbol revision returned by read --json.
+        #[arg(long)]
+        if_match: Option<String>,
+        /// Select the unique snippet starting on this absolute line (1-based).
+        #[arg(long, requires="old")]
+        at_line: Option<usize>,
+        /// Decode \n, \r, \t and \\ in --code and --old. Literal by default.
+        #[arg(long, requires="code")]
+        escaped: bool,
         /// JSON array of lines, relative to the symbol indentation. Retains CRLF.
-        #[arg(long, conflicts_with_all=["old","code","code_file","stdin"])]
+        #[arg(long, conflicts_with_all=["code","code_file","stdin"])]
         lines_json: Option<String>,
         #[arg(long)]
         symbol: String,
@@ -197,6 +206,7 @@ struct FileOutline {
 
 #[derive(Serialize)]
 struct SymbolReadOut {
+    revision: String,
     file: String,
     id: String,
     kind: String,
@@ -300,6 +310,7 @@ fn run() -> Result<()> {
             let mut out = BufWriter::new(stdout.lock());
             if json {
                 let payload = SymbolReadOut {
+                    revision: symedit::replacement::revision(code),
                     file: file.display().to_string(),
                     id: sym.id.clone(),
                     kind: sym.kind.clone(),
@@ -339,6 +350,9 @@ fn run() -> Result<()> {
             file,
             old,
             lines_json,
+            if_match,
+            at_line,
+            escaped,
             symbol,
             code,
             code_file,
@@ -346,16 +360,24 @@ fn run() -> Result<()> {
             no_verify,
             dry_run,
         } => {
-            let op = if let Some(json) = lines_json {
-                let lines = serde_json::from_str(&json).context("--lines-json expects an array of strings")?;
-                EditOp::ReplaceIndented {symbol, lines}
+            use symedit::replacement::{decode, Content, ScopedReplace};
+            let old = if escaped {
+                old.as_deref().map(decode).transpose()?
             } else {
-                let code = load_code(code, code_file, stdin)?;
-                match old {
-                    Some(old) => EditOp::ReplaceWithin {symbol,old,code},
-                    None => EditOp::Replace {symbol,code},
+                if old.as_deref().is_some_and(|s| s.contains("\\n") && !s.contains('\n')) {
+                    eprintln!("Hint: --old keeps literal backslashes. Use --escaped with --code to decode both arguments.");
                 }
+                old
             };
+            let code = if let Some(json) = lines_json {
+                Content::Lines(serde_json::from_str(&json).context("--lines-json expects an array of strings")?)
+            } else if escaped {
+                anyhow::ensure!(code_file.is_none() && !stdin, "Use only --code with --escaped");
+                Content::Text(decode(&code.context("--escaped requires --code")?)?)
+            } else {
+                Content::Text(load_code(code, code_file, stdin)?)
+            };
+            let op = EditOp::ScopedReplace(ScopedReplace {symbol, old, at_line, if_match, code});
             let tx = Transaction {edits: vec![FileEditBatch {file, ops: vec![op]}]};
             let res = execute_transaction(&tx, !no_verify, dry_run)?;
             emit_tx_result(&res, json)?;

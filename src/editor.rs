@@ -1,3 +1,4 @@
+use crate::replacement::{replace, Content, Input};
 use crate::lang::SupportedLang;
 use crate::symbols::{extract_symbols_opts, resolve_symbol};
 use crate::transaction::{commit, Change};
@@ -10,8 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOp {
+    ScopedReplace(crate::replacement::ScopedReplace),
     Replace {
         symbol: String,
         code: String,
@@ -156,48 +158,21 @@ pub fn apply_ops_in_memory(lang: SupportedLang, source: &str, ops: &[EditOp]) ->
 
     for op in ops {
         match op {
+            EditOp::ScopedReplace(r) => {
+                let input = match &r.code {
+                    Content::Lines(lines) => Input::Lines(lines),
+                    Content::Text(code) => Input::Text(code),
+                };
+                replace(&mut current, lang, &r.symbol, r.old.as_deref(), r.at_line, r.if_match.as_deref(), input)?;
+            }
             EditOp::ReplaceIndented { symbol, lines } => {
-                anyhow::ensure!(!lines.is_empty() && lines.iter().all(|s| !s.contains(['\n','\r'])),
-                    "Provide a nonempty array, one string per line");
-                let symbols = extract_symbols_opts(lang, &current, false)?;
-                let target = resolve_symbol(&symbols, symbol)?;
-                let prefix = current[..target.start_byte].rsplit('\n').next().unwrap();
-                anyhow::ensure!(prefix.trim().is_empty(), "Target starts mid-line. Use --old or literal --code instead");
-                let nl = if current.split_once('\n').is_some_and(|(line,_)| line.ends_with('\r')) { "\r\n" } else { "\n" };
-                let mut code = lines[0].clone();
-                for line in &lines[1..] {
-                    code.push_str(nl);
-                    if !line.is_empty() {
-                        code.push_str(prefix);
-                        code.push_str(line);
-                    }
-                }
-                current.replace_range(target.start_byte..target.end_byte, &code);
+                replace(&mut current, lang, symbol, None, None, None, Input::Lines(lines))?;
             }
             EditOp::ReplaceWithin { symbol, old, code } => {
-                anyhow::ensure!(!old.is_empty(), "The target snippet cannot be empty");
-                let symbols = extract_symbols_opts(lang, &current, false)?;
-                let target = resolve_symbol(&symbols, symbol)?;
-                let body = &current[target.start_byte..target.end_byte];
-                let index = body
-                    .find(old)
-                    .context("Snippet missing from target symbol")?;
-                anyhow::ensure!(
-                    body.rfind(old) == Some(index),
-                    "Snippet is ambiguous within {}",
-                    target.id
-                );
-                let start = target.start_byte + index;
-                current.replace_range(start..start + old.len(), code);
+                replace(&mut current, lang, symbol, Some(old), None, None, Input::Text(code))?;
             }
             EditOp::Replace { symbol, code } => {
-                let symbols = extract_symbols_opts(lang, &current, false)?;
-                let target = resolve_symbol(&symbols, symbol)?;
-                let mut next = String::with_capacity(current.len() + code.len());
-                next.push_str(&current[..target.start_byte]);
-                next.push_str(code);
-                next.push_str(&current[target.end_byte..]);
-                current = next;
+                replace(&mut current, lang, symbol, None, None, None, Input::Text(code))?;
             }
             EditOp::InsertBefore { symbol, code } => {
                 let symbols = extract_symbols_opts(lang, &current, false)?;

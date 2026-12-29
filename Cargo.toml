@@ -5,6 +5,7 @@ edition = "2021"
 description = "Semantic AST code explorer and atomic editor built for AI agents"
 
 [dependencies]
+blake3 = "1"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4"

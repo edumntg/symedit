@@ -19,7 +19,7 @@ def calculate(value):
 PY
 ```
 
-Use one input source. `--code` preserves literal backslashes. Prefer `--stdin`, `--code-file -` or `--code-file patch.py` for multiple lines. Partial replacement requires exactly one occurrence inside the symbol, including any indentation in the matched text. The transaction equivalent is `{"op":"replace_within","symbol":"Calculator.total","old":"return x","code":"return x + tax"}`.
+Use one input source. `--code` preserves literal backslashes. Prefer `--stdin`, `--code-file -` or `--code-file patch.py` for multiple lines. Partial replacement requires exactly one occurrence inside the symbol (or on the selected start line), including any indentation in the matched text. The transaction equivalent is `{"op":"replace_within","symbol":"Calculator.total","old":"return x","code":"return x + tax"}`.
 
 For a whole definition, pass one JSON string per line to avoid shell newline escapes. Keep the first line flush left. Further lines are relative to its original indentation. Blank lines stay empty. A CRLF file retains CRLF.
 
@@ -27,7 +27,20 @@ For a whole definition, pass one JSON string per line to avoid shell newline esc
 symedit replace app.py --symbol Calculator.total --lines-json '["def total(self):","    return sum(self.items)"]' --dry-run
 ```
 
-This mode requires a symbol starting on its own line. The transaction operation is `replace_indented` with a `lines` array. In JS and TS declarations such as `export const a = () => 1, b = () => 2`, a symbol covers its own declarator only. Use `--old` for an inline fragment.
+When a fragment repeats, inspect the reported lines. Select its absolute start line after reviewing the source. Pin the symbol to the revision you inspected to prevent a stale edit.
+
+```sh
+rev=$(symedit read throttle.js --symbol throttle --json | jq -er .revision)
+symedit replace throttle.js --symbol throttle --if-match "$rev" \
+  --old 'invoke(lastArgs);' --at-line 33 \
+  --lines-json '["if (lastArgs) {","  invoke(lastArgs);","}"]' --dry-run
+```
+
+Change 33 to the actual line in your file. Multiple matches on that line still fail. With `--old`, continuation lines inherit the line's leading whitespace before the match. Use `--escaped` with `--code` only when **both** arguments use escaped input (`\n`, `\t`, `\r`, `\\`). Unknown escapes fail. For transactions use `{"op":"scoped_replace","symbol":"throttle","old":"invoke(lastArgs);","at_line":33,"if_match":"<revision>","code":["deliver(lastArgs);"]}`. The code accepts a string or an array. Omit unused selectors. Unexpected operation fields are rejected to prevent ignored guards.
+
+The revision covers the exact symbol bytes, including internal line endings. It does not cover other definitions. Each operation checks the current staged text, so an earlier operation can invalidate a later revision.
+
+Whole-definition line arrays require a symbol starting on its own line. The transaction operation is `replace_indented` with a `lines` array. In JS and TS declarations such as `export const a = () => 1, b = () => 2`, a symbol covers its own declarator only. Use `--old` for an inline fragment.
 
 ### MCP over stdio
 
@@ -37,7 +50,7 @@ Register `symedit mcp --root /absolute/path/to/project` as a local stdio server.
 {"mcpServers":{"symedit":{"command":"symedit","args":["mcp","--root","/absolute/path/to/project"]}}}
 ```
 
-Use `symedit_preview` to review a change in a read-only client. Pass `file`, `symbol`, `code` and optionally `old`. It returns `before`, `after`, `verified` and diagnostics without writing or accepting a write flag. Syntax checks do not replace project tests.
+Use `symedit_preview` to review a change in a read-only client. Pass `file`, `symbol`, `code` and optionally `old`. Both read and preview return the original `revision`. Send it back as `if_match` on preview or replace. Both accept `at_line` with `old`. Preview returns `before`, `after`, `verified` and diagnostics without writing or accepting a write flag. Syntax checks do not replace project tests.
 
 The `symedit_read` tool accepts `file`, `symbol` and optional `fuzzy`. Use `symedit_replace` with `file`, `symbol`, `code` and optional `old`. Writes default to a syntax-checked dry run. To commit, repeat the request with `"dry_run":false`. The client can require approval for this tool even on a dry run. Inspect `isError` and `structuredContent` before proceeding. Run the project tests after a successful edit.
 
