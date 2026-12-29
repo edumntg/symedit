@@ -21,6 +21,9 @@ fn schemas() -> Value {
     let mut edit = common;
     edit["code"] = json!({"type":"string","description":"New content, with real line breaks"});
     edit["old"] = json!({"type":"string","minLength":1,"description":"Unique literal within the definition. Omit to replace the whole definition."});
+    edit["at_line"] = json!({"type":"integer","minimum":1,"description":"Absolute start line of the exact old snippet"});
+    edit["if_match"] =
+        json!({"type":"string","description":"Require revision returned by read or preview"});
     let preview_args = edit.clone();
     edit["dry_run"] = json!({"type":"boolean","default":true});
     json!({"tools":[
@@ -48,6 +51,8 @@ struct EditArgs {
     symbol: String,
     code: String,
     old: Option<String>,
+    at_line: Option<usize>,
+    if_match: Option<String>,
     #[serde(default = "preview")]
     dry_run: bool,
 }
@@ -90,7 +95,7 @@ fn invoke(root: &Path, params: &Value) -> Result<(Value, bool)> {
             let syms = extract_symbols_opts(lang, &src, false)?;
             match resolve_read(&syms, &a.symbol, a.fuzzy) {
                 Ok(s) => Ok((
-                    json!({"id":s.id,"start_line":s.start_line,"end_line":s.end_line,"code":&src[s.start_byte..s.end_byte]}),
+                    json!({"id":s.id,"revision":symedit::replacement::revision(&src[s.start_byte..s.end_byte]),"start_line":s.start_line,"end_line":s.end_line,"code":&src[s.start_byte..s.end_byte]}),
                     false,
                 )),
                 Err(err) => Ok((
@@ -109,19 +114,31 @@ fn invoke(root: &Path, params: &Value) -> Result<(Value, bool)> {
                 !args.get("old").is_some_and(Value::is_null),
                 "Omit old or specify a non-empty string"
             );
+            ensure!(
+                ["at_line", "if_match"]
+                    .iter()
+                    .all(|k| !args.get(k).is_some_and(Value::is_null)),
+                "Omit unused selectors instead of null"
+            );
             let EditArgs {
                 file,
                 symbol,
                 code,
                 old,
+                at_line,
+                if_match,
                 dry_run,
             } = serde_json::from_value(args)?;
             let file = local(root, &file)?;
             let lookup = readonly.then(|| symbol.clone());
-            let op = match old {
-                Some(old) => EditOp::ReplaceWithin { symbol, old, code },
-                None => EditOp::Replace { symbol, code },
-            };
+            use symedit::replacement::{Content, ScopedReplace};
+            let op = EditOp::ScopedReplace(ScopedReplace {
+                symbol,
+                old,
+                at_line,
+                if_match,
+                code: Content::Text(code),
+            });
             if let Some(lookup) = lookup {
                 // This tool has no path to a filesystem write, even on invalid input.
                 let lang = SupportedLang::require_from_path(&file)?;
@@ -134,7 +151,7 @@ fn invoke(root: &Path, params: &Value) -> Result<(Value, bool)> {
                 let after =
                     &updated[target.start_byte..updated.len() - (src.len() - target.end_byte)];
                 return Ok((
-                    json!({"id":target.id, "start_line":target.start_line, "before":before,"after":after,
+                    json!({"id":target.id, "start_line":target.start_line, "before":before,"revision":symedit::replacement::revision(before),"after":after,
                     "verified":diagnostics.is_empty(),"diagnostics":diagnostics,"committed":false}),
                     !diagnostics.is_empty(),
                 ));

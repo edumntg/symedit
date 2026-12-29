@@ -9,7 +9,7 @@ Inspect code structure cheaply and apply syntax-verified atomic edits by symbol 
 
 Use `--dry-run` before a multi-file change. Re-read after a conflict. Run project checks after syntax validation.
 
-Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment use `replace FILE --symbol ID --old TEXT --code NEW`. For multiline edits pipe real line breaks with `--stdin`. For a whole definition use `--lines-json` with a JSON array of lines relative to the first line. For local MCP use `symedit_read` and `symedit_preview` for read-only work. Only `symedit_replace` can commit (explicit `dry_run: false`, subject to client approval).
+Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment use `replace FILE --symbol ID --old TEXT --code NEW`. Pass the revision from `read --json` to `--if-match` (MCP `if_match`). If a snippet repeats, inspect it before adding `--at-line N` (MCP `at_line`). Use `--old` with `--lines-json` for indented fragments. For multiline edits pipe real line breaks with `--stdin`. For a whole definition use `--lines-json` with a JSON array of lines relative to the first line. For local MCP use `symedit_read` and `symedit_preview` for read-only work. Only `symedit_replace` can commit (explicit `dry_run: false`, subject to client approval).
 
 ## Commands
 
@@ -46,7 +46,7 @@ Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment u
    ```bash
    symedit apply --tx edits.json --json
    ```
-   Ops: `replace`, `replace_within`, `insert_before`, `insert_after`, `delete`, `replace_lines`, `delete_lines`.
+   Ops: `replace`, `replace_within`, `scoped_replace`, `insert_before`, `insert_after`, `delete`, `replace_lines`, `delete_lines`.
 7. **Fast syntax check**:
    ```bash
    symedit check <file-or-dir> [--no-cache] --json
