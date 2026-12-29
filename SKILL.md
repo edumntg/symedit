@@ -9,6 +9,8 @@ Inspect code structure cheaply and apply syntax-verified atomic edits by symbol 
 
 Use `--dry-run` before a multi-file change. Re-read after a conflict. Run project checks after syntax validation.
 
+Use `read --fuzzy --json` on a miss, then verify the ID. For a unique fragment use `replace FILE --symbol ID --old TEXT --code NEW`. For multiline edits pipe real line breaks with `--stdin`. The local MCP tools are `symedit_read` and `symedit_replace` (preview by default).
+
 ## Commands
 
 1. **Outline before reading**:
@@ -44,7 +46,7 @@ Use `--dry-run` before a multi-file change. Re-read after a conflict. Run projec
    ```bash
    symedit apply --tx edits.json --json
    ```
-   Ops: `replace`, `insert_before`, `insert_after`, `delete`, `replace_lines`, `delete_lines`.
+   Ops: `replace`, `replace_within`, `insert_before`, `insert_after`, `delete`, `replace_lines`, `delete_lines`.
 7. **Fast syntax check**:
    ```bash
    symedit check <file-or-dir> [--no-cache] --json

@@ -1,3 +1,4 @@
+mod mcp;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use ignore::{WalkBuilder, WalkState};
@@ -12,7 +13,7 @@ use symedit::editor::{
 };
 use symedit::lang::SupportedLang;
 use symedit::symbols::{
-    extract_symbols_filtered, extract_symbols_opts, flatten_symbols, resolve_symbol, Symbol,
+    extract_symbols_filtered, extract_symbols_opts, flatten_symbols, resolve_read, Symbol,
 };
 use symedit::verify::{check_syntax, SyntaxDiagnostic};
 
@@ -33,6 +34,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Serve local JSON-RPC over stdio, restricted to a workspace
+    Mcp {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// Extract structural symbol outline for a file or directory
     Outline {
         path: PathBuf,
@@ -40,6 +46,9 @@ enum Commands {
     /// Read a specific symbol's full source code
     Read {
         file: PathBuf,
+        /// Permit an unambiguous close match for read-only lookup
+        #[arg(long)]
+        fuzzy: bool,
         #[arg(long)]
         symbol: String,
     },
@@ -57,6 +66,9 @@ enum Commands {
     /// Replace a symbol's definition atomically
     Replace {
         file: PathBuf,
+        /// Replace just one exact, unique snippet inside the target definition
+        #[arg(long)]
+        old: Option<String>,
         #[arg(long)]
         symbol: String,
         #[arg(long)]
@@ -251,7 +263,12 @@ fn run() -> Result<()> {
             }
             out.flush()?;
         }
-        Commands::Read { file, symbol } => {
+        Commands::Mcp { root } => mcp::serve(&root)?,
+        Commands::Read {
+            file,
+            symbol,
+            fuzzy,
+        } => {
             let lang = SupportedLang::require_from_path(&file)?;
             let src = fs::read_to_string(&file)
                 .with_context(|| format!("Failed to read '{}'", file.display()))?;
@@ -263,7 +280,17 @@ fn run() -> Result<()> {
                 .next()
                 .unwrap_or(&symbol);
             let symbols = extract_symbols_filtered(lang, &src, false, Some(leaf.as_bytes()))?;
-            let sym = resolve_symbol(&symbols, &symbol)?;
+            let all;
+            let sym = match resolve_read(&symbols, &symbol, false) {
+                Ok(s) => s,
+                Err(_) => {
+                    all = extract_symbols_opts(lang, &src, false)?;
+                    resolve_read(&all, &symbol, fuzzy)?
+                }
+            };
+            if fuzzy && !json && sym.id != symbol {
+                eprintln!("Resolved to {}", sym.id);
+            }
             let code = &src[sym.start_byte..sym.end_byte];
 
             let stdout = io::stdout();
@@ -307,6 +334,7 @@ fn run() -> Result<()> {
         }
         Commands::Replace {
             file,
+            old,
             symbol,
             code,
             code_file,
@@ -318,15 +346,22 @@ fn run() -> Result<()> {
             let tx = Transaction {
                 edits: vec![FileEditBatch {
                     file,
-                    ops: vec![EditOp::Replace {
-                        symbol,
-                        code: new_code,
+                    ops: vec![match old {
+                        Some(old) => EditOp::ReplaceWithin {
+                            symbol,
+                            old,
+                            code: new_code,
+                        },
+                        None => EditOp::Replace {
+                            symbol,
+                            code: new_code,
+                        },
                     }],
                 }],
             };
             let res = execute_transaction(&tx, !no_verify, dry_run)?;
             emit_tx_result(&res, json)?;
-            if !res.committed && !dry_run {
+            if !res.committed && (!dry_run || res.files.iter().any(|f| !f.diagnostics.is_empty())) {
                 std::process::exit(2);
             }
         }
@@ -666,19 +701,27 @@ fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 fn load_code(code: Option<String>, code_file: Option<PathBuf>, use_stdin: bool) -> Result<String> {
+    if [code.is_some(), code_file.is_some(), use_stdin]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+        != 1
+    {
+        bail!("Choose exactly one input: --code, --code-file PATH, or --stdin")
+    }
     if let Some(c) = code {
+        if c.contains("\\n") && !c.contains('\n') {
+            eprintln!("Hint: --code keeps literal backslashes. For multiple lines use --stdin with a quoted heredoc, or --code-file PATH.");
+        }
         return Ok(c);
     }
-    if let Some(p) = code_file {
+    if let Some(p) = code_file.filter(|p| p != Path::new("-")) {
         return fs::read_to_string(&p)
             .with_context(|| format!("Failed to read code file '{}'", p.display()));
     }
-    if use_stdin {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        return Ok(buf);
-    }
-    bail!("Provide code via --code, --code-file, or --stdin")
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    Ok(buf)
 }
 
 #[cfg(unix)]

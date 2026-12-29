@@ -12,12 +12,35 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditOp {
-    Replace { symbol: String, code: String },
-    InsertBefore { symbol: String, code: String },
-    InsertAfter { symbol: String, code: String },
-    Delete { symbol: String },
-    ReplaceLines { start_line: usize, end_line: usize, code: String },
-    DeleteLines { start_line: usize, end_line: usize },
+    Replace {
+        symbol: String,
+        code: String,
+    },
+    ReplaceWithin {
+        symbol: String,
+        old: String,
+        code: String,
+    },
+    InsertBefore {
+        symbol: String,
+        code: String,
+    },
+    InsertAfter {
+        symbol: String,
+        code: String,
+    },
+    Delete {
+        symbol: String,
+    },
+    ReplaceLines {
+        start_line: usize,
+        end_line: usize,
+        code: String,
+    },
+    DeleteLines {
+        start_line: usize,
+        end_line: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +152,22 @@ pub fn apply_ops_in_memory(lang: SupportedLang, source: &str, ops: &[EditOp]) ->
 
     for op in ops {
         match op {
+            EditOp::ReplaceWithin { symbol, old, code } => {
+                anyhow::ensure!(!old.is_empty(), "The target snippet cannot be empty");
+                let symbols = extract_symbols_opts(lang, &current, false)?;
+                let target = resolve_symbol(&symbols, symbol)?;
+                let body = &current[target.start_byte..target.end_byte];
+                let index = body
+                    .find(old)
+                    .context("Snippet missing from target symbol")?;
+                anyhow::ensure!(
+                    body.rfind(old) == Some(index),
+                    "Snippet is ambiguous within {}",
+                    target.id
+                );
+                let start = target.start_byte + index;
+                current.replace_range(start..start + old.len(), code);
+            }
             EditOp::Replace { symbol, code } => {
                 let symbols = extract_symbols_opts(lang, &current, false)?;
                 let target = resolve_symbol(&symbols, symbol)?;
